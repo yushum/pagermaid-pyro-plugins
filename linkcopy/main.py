@@ -26,7 +26,7 @@ from pagermaid.listener import listener
 log = logging.getLogger("linkcopy")
 HELP = (
     "用法：,linkcopy <起始链接> [结束链接] [--single]\n"
-    "两个链接批量复制同一聊天内的闭区间，最多 1000 个消息 ID。\n"
+    "两个链接批量复制同一聊天的消息或同一帖子的评论，最多 1000 个 ID。\n"
     "也可以回复一条含消息链接的消息发送 ,linkcopy。\n"
     "默认保留相册；--single 逐条复制。批量任务用 ,linkcopy cancel 停止。"
 )
@@ -89,6 +89,10 @@ class MessageLink:
     single: bool = False
     comment_id: int | None = None
 
+    @property
+    def range_id(self):
+        return self.comment_id or self.message_id
+
 
 @dataclass
 class BatchState:
@@ -105,14 +109,14 @@ class BatchState:
     def next_id(self):
         return next(
             (
-                mid for mid in range(self.start.message_id, self.end.message_id + 1)
+                mid for mid in range(self.start.range_id, self.end.range_id + 1)
                 if mid not in self.handled
             ),
             None,
         )
 
     def summary(self):
-        total = self.end.message_id - self.start.message_id + 1
+        total = self.end.range_id - self.start.range_id + 1
         return (
             f"已处理 {len(self.handled)}/{total}（{len(self.handled) / total:.1%}）\n"
             f"已发送 {self.sent} 条 · 已跳过 {self.skipped} 条"
@@ -207,15 +211,18 @@ def _request(message):
         link = parse_link(args[0])
         if len(args) == 2:
             end = parse_link(args[1])
+            if (link.comment_id is None) != (end.comment_id is None):
+                raise LinkCopyError("评论区间的起始和结束都需要使用评论链接。")
             start_chat = link.chat.casefold() if isinstance(link.chat, str) else link.chat
             end_chat = end.chat.casefold() if isinstance(end.chat, str) else end.chat
-            if start_chat != end_chat:
+            if link.comment_id:
+                if start_chat != end_chat or link.message_id != end.message_id:
+                    raise LinkCopyError("两个评论链接必须来自同一篇频道帖子。")
+            elif start_chat != end_chat:
                 raise LinkCopyError("批量复制的两个链接必须来自同一频道或群组。")
-            if link.comment_id is not None or end.comment_id is not None:
-                raise LinkCopyError("评论链接暂不支持区间复制，请使用单条链接。")
-            if end.message_id < link.message_id:
+            if end.range_id < link.range_id:
                 raise LinkCopyError("结束消息 ID 不能小于起始消息 ID。")
-            if end.message_id - link.message_id + 1 > BATCH_LIMIT:
+            if end.range_id - link.range_id + 1 > BATCH_LIMIT:
                 raise LinkCopyError(f"一次最多复制 {BATCH_LIMIT} 个消息 ID，请缩小区间。")
     elif not args and message.reply_to_message:
         link = _reply_link(message.reply_to_message)
@@ -785,10 +792,51 @@ async def _sources(client, source, single):
     return sources
 
 
-def _resume_link(link, message_id):
+def _resume_link(link, message_id, single=False):
     if isinstance(link.chat, int):
-        return f"https://t.me/c/{-link.chat - 1000000000000}/{message_id}"
-    return f"https://t.me/{link.chat}/{message_id}"
+        base = f"https://t.me/c/{-link.chat - 1000000000000}"
+    else:
+        base = f"https://t.me/{link.chat}"
+    if link.comment_id:
+        suffix = "&single" if single else ""
+        return f"{base}/{link.message_id}?comment={message_id}{suffix}"
+    return f"{base}/{message_id}"
+
+
+async def _comment_thread(client, link):
+    peer = await _rpc(client.resolve_peer, link.chat)
+    result = await _rpc(
+        client.invoke,
+        raw.functions.messages.GetDiscussionMessage(peer=peer, msg_id=link.message_id),
+        sleep_threshold=-1,
+    )
+    # Telegram 按 ID 倒序返回讨论消息，自动转发的帖子位于末尾。
+    root = result.messages[-1] if result.messages else None
+    if not isinstance(root, raw.types.Message) or not isinstance(root.peer_id, raw.types.PeerChannel):
+        raise LinkCopyError("无法读取该帖子的评论区。")
+    discussion_peer = await _rpc(client.resolve_peer, utils.get_peer_id(root.peer_id))
+    return discussion_peer, root.id
+
+
+async def _comment_page(client, thread, ids):
+    peer, root_id = thread
+    result = await _rpc(
+        client.invoke,
+        raw.functions.messages.GetReplies(
+            peer=peer,
+            msg_id=root_id,
+            offset_id=ids[-1],
+            offset_date=0,
+            add_offset=-1,
+            limit=len(ids),
+            max_id=0,
+            min_id=ids[0] - 1,
+            hash=0,
+        ),
+        sleep_threshold=-1,
+    )
+    # add_offset=-1 包含结束 ID；若该 ID 缺失，主循环仍按请求的 ID 取值。
+    return await utils.parse_messages(client, result, replies=0)
 
 
 def _batch_checkpoint(state):
@@ -815,10 +863,15 @@ async def _run_batch(client, message, start, end, single):
     _batches[chat_id] = state
     try:
         await _transfer_status(message, "正在读取来源消息…")
-        for first in range(start.message_id, end.message_id + 1, BATCH_FETCH_SIZE):
+        _batch_checkpoint(state)
+        thread = await _comment_thread(client, start) if start.comment_id else None
+        for first in range(start.range_id, end.range_id + 1, BATCH_FETCH_SIZE):
             _batch_checkpoint(state)
-            ids = list(range(first, min(first + BATCH_FETCH_SIZE, end.message_id + 1)))
-            messages = await _rpc(client.get_messages, start.chat, ids)
+            ids = list(range(first, min(first + BATCH_FETCH_SIZE, end.range_id + 1)))
+            if thread is None:
+                messages = await _rpc(client.get_messages, start.chat, ids)
+            else:
+                messages = await _comment_page(client, thread, ids)
             sources_by_id = {item.id: item for item in messages if item and not item.empty}
             for mid in ids:
                 if mid in state.handled:
@@ -848,7 +901,7 @@ async def _run_batch(client, message, start, end, single):
                         # 区间边界裁剪相册；已发成员不重复发送，跨读取批次也保持去重。
                         sources = [
                             item for item in sources
-                            if start.message_id <= item.id <= end.message_id
+                            if start.range_id <= item.id <= end.range_id
                             and item.id not in state.handled
                         ]
                         _batch_checkpoint(state)
@@ -864,13 +917,13 @@ async def _run_batch(client, message, start, end, single):
     except BatchStopped:
         text = "批量复制已停止。\n" + state.summary()
         if state.next_id is not None:
-            text += "\n下次可从此链接继续：" + _resume_link(start, state.next_id)
+            text += "\n下次可从此链接继续：" + _resume_link(start, state.next_id, single)
         await _status(message, text)
     except Exception as exc:
         text = "批量任务已中止。\n" + state.summary() + "\n" + _error_text(exc)
         if state.next_id is not None:
             text += (
-                "\n停止于：" + _resume_link(start, state.next_id)
+                "\n停止于：" + _resume_link(start, state.next_id, single)
                 + "\n该条或相册可能已送达，请检查目标聊天后再决定从哪里继续；不要直接重跑整个区间。"
             )
         raise LinkCopyError(text) from exc

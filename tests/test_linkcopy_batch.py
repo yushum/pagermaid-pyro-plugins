@@ -1,10 +1,11 @@
 import asyncio
 import unittest
+from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
 import test_linkcopy
-from pyrogram import errors
+from pyrogram import errors, raw
 from pyrogram.enums import MessageEntityType, ParseMode
 from pyrogram.types import Message, MessageEntity, Video
 
@@ -54,11 +55,126 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
             ("https://t.me/example/1 https://t.me/example/1001", "1000"),
             ("https://t.me/example/42?comment=9 https://t.me/example/44", "评论"),
             ("https://t.me/example/42 https://t.me/example/44?comment=9", "评论"),
+            ("https://t.me/example/42?comment=9 https://t.me/example/44?comment=10", "同一篇"),
+            ("https://t.me/example/42?comment=9 https://t.me/another/42?comment=10", "同一篇"),
+            ("https://t.me/example/42?comment=10 https://t.me/example/42?comment=9", "不能小于"),
+            ("https://t.me/example/42?comment=9 https://t.me/example/42?comment=1009", "1000"),
         ):
             with self.subTest(args=args):
                 self.command.arguments = args
                 with self.assertRaisesRegex(module.LinkCopyError, reason):
                     module._request(self.command)
+
+    async def test_comment_range_reads_both_inclusive_pages_in_order(self):
+        self.command.arguments = (
+            "https://t.me/xiaochen23333/14252?comment=61641 "
+            "https://t.me/Xiaochen23333/14252?comment=61754"
+        )
+        discussion_id = 1111111111
+        channel = raw.types.InputPeerChannel(channel_id=1234567890, access_hash=1)
+        discussion = raw.types.InputPeerChannel(channel_id=discussion_id, access_hash=2)
+        self.client.resolve_peer = AsyncMock(side_effect=[channel, discussion])
+        self.client.message_cache = AsyncMock()
+        group = raw.types.Channel(
+            id=discussion_id, title="讨论组", photo=raw.types.ChatPhotoEmpty(),
+            date=1, megagroup=True, access_hash=2,
+        )
+        peer = raw.types.PeerChannel(channel_id=discussion_id)
+        root = raw.types.Message(id=61000, peer_id=peer, date=1, message="频道帖子")
+        first = raw.types.Message(
+            id=61641, peer_id=peer, date=2, message="起始评论",
+            reply_to=raw.types.MessageReplyHeader(reply_to_msg_id=root.id),
+        )
+        nested = raw.types.Message(
+            id=61741, peer_id=peer, date=3, message="评论的回复",
+            reply_to=raw.types.MessageReplyHeader(reply_to_msg_id=first.id, reply_to_top_id=root.id),
+        )
+        last = raw.types.Message(
+            id=61754, peer_id=peer, date=4, message="结束评论",
+            reply_to=raw.types.MessageReplyHeader(reply_to_msg_id=root.id),
+            entities=[raw.types.MessageEntityBold(offset=0, length=2)],
+        )
+        responses = [
+            raw.types.messages.DiscussionMessage(
+                messages=[first, root], unread_count=0, chats=[group], users=[],
+            ),
+            raw.types.messages.Messages(messages=[first], chats=[group], users=[], topics=[]),
+            raw.types.messages.Messages(messages=[last, nested], chats=[group], users=[], topics=[]),
+        ]
+        self.client.invoke = AsyncMock(side_effect=[
+            raw.core.TLObject.read(BytesIO(response.write())) for response in responses
+        ])
+
+        await module.linkcopy(self.client, self.command)
+
+        self.client.resolve_peer.assert_has_awaits([call("xiaochen23333"), call(-1001111111111)])
+        requests = self.client.invoke.await_args_list
+        self.assertEqual(len(requests), 3, self.status())
+        lookup, page_one, page_two = [item.args[0] for item in requests]
+        self.assertIsInstance(lookup, raw.functions.messages.GetDiscussionMessage)
+        self.assertIs(lookup.peer, channel)
+        self.assertEqual(lookup.msg_id, 14252)
+        for request, offset_id, min_id, limit in (
+            (page_one, 61740, 61640, 100), (page_two, 61754, 61740, 14),
+        ):
+            self.assertIsInstance(request, raw.functions.messages.GetReplies)
+            self.assertIs(request.peer, discussion)
+            self.assertEqual(request.msg_id, root.id)
+            self.assertEqual((request.offset_id, request.add_offset), (offset_id, -1))
+            self.assertEqual((request.min_id, request.limit), (min_id, limit))
+        sends = self.client.send_message.await_args_list
+        self.assertEqual(
+            [item.kwargs["text"] for item in sends], ["起始评论", "评论的回复", "结束评论"],
+        )
+        self.assertEqual(sends[-1].kwargs["entities"][0].type, MessageEntityType.BOLD)
+        self.client.get_messages.assert_not_called()
+        self.client.delete_messages.assert_awaited_once()
+        self.assertFalse(module._batches)
+
+    async def test_comment_range_resumes_with_private_post_and_next_comment(self):
+        self.command.arguments = (
+            "https://t.me/c/1234567890/42?comment=100 "
+            "https://t.me/c/1234567890/42?comment=103 --single"
+        )
+        original_send = self.client.send_message.side_effect
+
+        async def send_then_stop(**kwargs):
+            result = await original_send(**kwargs)
+            module._batches[self.command.chat.id].stop.set()
+            return result
+
+        self.client.send_message.side_effect = send_then_stop
+        with (
+            patch.object(module, "_comment_thread", return_value=(None, 98)),
+            patch.object(module, "_comment_page", return_value=[
+                Message(id=100, text="起始评论"), Message(id=103, text="结束评论"),
+            ]),
+        ):
+            await module.linkcopy(self.client, self.command)
+
+        self.client.send_message.assert_awaited_once()
+        self.assertIn("已处理 1/4", self.status())
+        self.assertIn("https://t.me/c/1234567890/42?comment=101&single", self.status())
+        self.assertFalse(module._batches)
+
+    async def test_comment_range_crops_album_at_both_comment_ids(self):
+        self.command.arguments = (
+            "https://t.me/example/42?comment=100 https://t.me/example/42?comment=101"
+        )
+        sources = [self.photo(mid, album="group") for mid in range(99, 103)]
+        self.client.get_media_group = AsyncMock(return_value=sources)
+        with (
+            patch.object(module, "_comment_thread", return_value=(None, 98)),
+            patch.object(module, "_comment_page", side_effect=[[sources[1]], [sources[2]]]),
+            patch.object(module, "BATCH_FETCH_SIZE", 1),
+        ):
+            await module.linkcopy(self.client, self.command)
+
+        self.client.get_media_group.assert_awaited_once_with(sources[1].chat.id, 100)
+        self.client.send_media_group.assert_awaited_once()
+        media = self.client.send_media_group.call_args.kwargs["media"]
+        self.assertEqual([item.media for item in media], ["photo-100", "photo-101"])
+        self.client.delete_messages.assert_awaited_once()
 
     async def test_example_copies_all_79_videos_in_order(self):
         videos = [
