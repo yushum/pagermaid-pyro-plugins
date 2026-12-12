@@ -27,11 +27,12 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(module._active)
 
     def pages(self, *pages):
-        thread = self.enterContext(patch.object(module, "_comment_thread", return_value=(None, 100)))
+        peer = raw.types.InputPeerChannel(channel_id=3905000521, access_hash=1)
+        thread = self.enterContext(patch.object(module, "_comment_thread", return_value=(peer, 100)))
         self.enterContext(patch.object(module, "_comment_page", side_effect=[*pages, []]))
         return thread
 
-    async def test_original_channel_only_across_sparse_pages_and_nested_replies(self):
+    async def test_channel_and_linked_group_across_sparse_pages_and_nested_replies(self):
         group_id, channel_id, other_id = 1111111111, 1234567890, 2222222222
         group = raw.types.PeerChannel(channel_id=group_id)
         channel = raw.types.PeerChannel(channel_id=channel_id)
@@ -85,10 +86,38 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(request.peer, peers[1])
             self.assertEqual((request.msg_id, request.add_offset), (100, 0))
         sends = [call.kwargs for call in self.client.send_message.await_args_list]
-        self.assertEqual([item["text"] for item in sends], ["原帖", "第一条", "楼中楼"])
+        self.assertEqual(
+            [item["text"] for item in sends], ["原帖", "第一条", "匿名管理员", "楼中楼"],
+        )
         self.assertEqual(sends[-1]["entities"][0].type, MessageEntityType.BOLD)
         for item in sends:
             self.assertEqual((item["message_thread_id"], item["reply_to_message_id"]), (7, 6))
+        self.client.delete_messages.assert_awaited_once()
+
+    async def test_short_flag_copies_linked_group_albums_but_not_other_groups(self):
+        self.command.arguments = "https://t.me/xiaochen23333/15925 -c"
+        group = Chat(id=-1003905000521, type=ChatType.SUPERGROUP)
+        other = Chat(id=-1003905000522, type=ChatType.SUPERGROUP)
+        # 复现 143 条媒体跨越 100 条分页边界，第二页接续同一相册。
+        items = [
+            self.photo(mid, album=str((mid - 69457) // 10), sender_chat=group)
+            for mid in range(69599, 69456, -1)
+        ]
+        for item in items:
+            item.chat = group
+        self.pages(items[:100], items[100:] + [
+            Message(id=69456, text="其他群组", chat=group, sender_chat=other),
+            Message(id=69455, text="自动转发", chat=group, sender_chat=group, automatic_forward=True),
+        ])
+        await module.linkcopy(self.client, self.command)
+        self.client.send_message.assert_awaited_once()
+        self.assertEqual(self.client.send_message.call_args.kwargs["text"], "原帖")
+        albums = [call.kwargs["media"] for call in self.client.send_media_group.await_args_list]
+        self.assertEqual([len(album) for album in albums], [10] * 14 + [3])
+        self.assertEqual(
+            [item.media for album in albums for item in album],
+            [f"photo-{mid}" for mid in range(69457, 69600)],
+        )
         self.client.delete_messages.assert_awaited_once()
 
     async def test_album_members_are_filtered_and_grouped_across_pages(self):
@@ -103,7 +132,7 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
         self.client.delete_messages.assert_awaited_once()
 
     async def test_reply_input_single_uses_first_album_member_for_discussion_only(self):
-        self.command.arguments = "--comments --single"
+        self.command.arguments = "-c --single"
         self.command.reply_to_message = Message(id=5, text="https://t.me/example/42")
         self.command.reply_to_message_id = 5
         post = [self.photo(mid, album="post") for mid in (42, 41)]
@@ -154,10 +183,11 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已停止", self.client.edit_message_text.call_args.args[2])
 
     async def test_rejects_comment_range_and_non_channel_sources(self):
-        for args in ("t.me/example/42?comment=66", "t.me/example/42 t.me/example/43"):
-            self.command.arguments = args + " --comments"
-            with self.assertRaisesRegex(module.LinkCopyError, "单个频道帖子"):
-                module._request(self.command)
+        for flag in ("-c", "--comments"):
+            for args in ("t.me/example/42?comment=66", "t.me/example/42 t.me/example/43"):
+                self.command.arguments = f"{args} {flag}"
+                with self.assertRaisesRegex(module.LinkCopyError, "单个频道帖子"):
+                    module._request(self.command)
         self.command.arguments = "t.me/example/42 --comments"
         self.post.chat = self.command.chat
         await module.linkcopy(self.client, self.command)

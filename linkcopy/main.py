@@ -27,7 +27,7 @@ from pagermaid.listener import listener
 log = logging.getLogger("linkcopy")
 HELP = (
     "用法：,linkcopy <起始链接> [结束链接] [--single]\n"
-    ",linkcopy <频道帖子链接> --comments 同时复制原频道在该帖下发的所有评论。\n"
+    ",linkcopy <频道帖子链接> -c（或 --comments）同时复制原频道和关联讨论组身份发出的评论。\n"
     "两个链接批量复制同一聊天的消息或同一帖子的评论，最多 1000 个 ID。\n"
     "也可以回复一条含消息链接的消息发送 ,linkcopy。\n"
     "默认保留相册；--single 逐条复制。批量任务用 ,linkcopy cancel 停止。"
@@ -111,7 +111,7 @@ class PostState(CopyProgress):
 
     def summary(self):
         return (
-            f"找到原频道评论 {self.matched} 条\n"
+            f"找到符合条件的评论 {self.matched} 条\n"
             f"已发送 {self.sent} 条（含原帖） · 已跳过 {self.skipped} 条"
         )
 
@@ -217,14 +217,21 @@ def _reply_link(message):
     return links.pop()
 
 
-def _link_args(message):
-    return [arg for arg in (message.arguments or "").split() if arg not in ("--single", "--comments")]
+def _arguments(message):
+    links = []
+    single = comments = False
+    for arg in (message.arguments or "").split():
+        if arg in ("-c", "--comments"):
+            comments = True
+        elif arg == "--single":
+            single = True
+        else:
+            links.append(arg)
+    return links, single, comments
 
 
 def _request(message):
-    args = _link_args(message)
-    flags = (message.arguments or "").split()
-    single = "--single" in flags
+    args, single, comments = _arguments(message)
     if len(args) == 3 and args[1] in ("-", "到"):
         args.pop(1)
     end = None
@@ -249,8 +256,8 @@ def _request(message):
         link = _reply_link(message.reply_to_message)
     else:
         raise LinkCopyError(HELP)
-    if "--comments" in flags and (end or link.comment_id):
-        raise LinkCopyError("--comments 只能用于单个频道帖子链接，不能用于评论链接或区间。")
+    if comments and (end or link.comment_id):
+        raise LinkCopyError("-c / --comments 只能用于单个频道帖子链接，不能用于评论链接或区间。")
     return link, single or link.single or bool(end and end.single), end
 
 
@@ -968,7 +975,9 @@ async def _channel_comments(client, link, channel_id, state, message):
     except (errors.MsgIdInvalid, errors.MessageIdInvalid):
         # 原帖已成功读取；没有关联讨论消息的帖子仍可单独复制。
         return []
-    _, root_id = thread
+    discussion_peer, root_id = thread
+    # 匿名管理员以讨论组身份发言，只接受当前帖子实际关联的讨论组。
+    allowed_senders = {channel_id, utils.get_peer_id(discussion_peer)}
     comments = {}
     offset = 0
     while True:
@@ -982,12 +991,12 @@ async def _channel_comments(client, link, channel_id, state, message):
         for item in page:
             if (
                 item.id <= root_id or item.empty or item.service or item.automatic_forward
-                or not item.sender_chat or item.sender_chat.id != channel_id
+                or not item.sender_chat or item.sender_chat.id not in allowed_senders
             ):
                 continue
             comments[item.id] = item
         state.matched = len(comments)
-        await _transfer_status(message, "正在读取原频道评论…")
+        await _transfer_status(message, "正在读取帖子评论…")
         if oldest <= root_id:
             break
         offset = oldest
@@ -1028,7 +1037,7 @@ async def _run_post(client, message, link, source, destination, single):
                 continue
             if state.sent:
                 await _batch_pause(state)
-                await _transfer_status(message, "正在复制原频道评论…")
+                await _transfer_status(message, "正在复制帖子评论…")
                 _batch_checkpoint(state)
             if first.text:
                 await _send_text(client, first, destination)
@@ -1072,10 +1081,11 @@ async def _run(client, message):
             raise LinkCopyError("评论不存在、已删除，或当前账号无法读取讨论组。")
     if source.service:
         raise LinkCopyError("服务消息（入群、置顶通知等）无法复制。")
-    destination = _destination(message, not _link_args(message))
-    if "--comments" in (message.arguments or "").split():
+    links, _, comments = _arguments(message)
+    destination = _destination(message, not links)
+    if comments:
         if not source.chat or source.chat.type != ChatType.CHANNEL:
-            raise LinkCopyError("--comments 需要提供频道帖子链接。")
+            raise LinkCopyError("-c / --comments 需要提供频道帖子链接。")
         await _run_post(client, message, link, source, destination, single)
         return
     if source.text:
@@ -1099,7 +1109,7 @@ async def _run(client, message):
     outgoing=True,
     ignore_edited=True,
     description="按消息链接或链接区间复制原文和媒体",
-    parameters="<起始链接> [结束链接] [--single] [--comments] / cancel（或回复含链接的消息）",
+    parameters="<起始链接> [结束链接] [--single] [-c|--comments] / cancel（或回复含链接的消息）",
 )
 async def linkcopy(client: Client, message: Message):
     # 来源读取使用当前账号，禁止 sudo 用户通过本命令读取账号的私有频道。
