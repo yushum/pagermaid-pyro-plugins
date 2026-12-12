@@ -76,8 +76,8 @@ class LinkCopyDownloadTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.inflight -= 1
 
-    async def native_download(self, message, file_name):
-        self.native_signature.bind(self.client, message, file_name=file_name)
+    async def native_download(self, message, file_name, progress):
+        self.native_signature.bind(self.client, message, file_name=file_name, progress=progress)
         target = Path(file_name)
         self.assertFalse(target.exists(), "原生回退前必须删除并行下载留下的残片")
         target.write_bytes(self.data)

@@ -23,6 +23,13 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         delay.start()
         self.addCleanup(delay.stop)
         self.assertFalse(module._batches)
+        delete = self.client.delete_messages.side_effect
+
+        async def capture_completion(*args, **kwargs):
+            self.completed_summary = module._batches[self.command.chat.id].summary()
+            return await delete(*args, **kwargs)
+
+        self.client.delete_messages.side_effect = capture_completion
 
     def batch(self, sources, start=42, end=44):
         self.command.arguments = f"https://t.me/example/{start} https://t.me/example/{end}"
@@ -192,9 +199,9 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
             [f"video-{mid}" for mid in range(45916, 45995)],
         )
         self.client.get_messages.assert_awaited_once_with("example", list(range(45916, 45995)))
-        self.assertIn("79/79", self.status())
-        self.assertIn("已发送 79 条", self.status())
-        self.client.delete_messages.assert_not_called()
+        self.client.delete_messages.assert_awaited_once()
+        self.assertIn("79/79", self.completed_summary)
+        self.assertIn("已发送 79 条", self.completed_summary)
         self.assertFalse(module._batches)
 
     async def test_skips_missing_deleted_and_unsupported_messages(self):
@@ -207,8 +214,8 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         ], 42, 47)
         await module.linkcopy(self.client, self.command)
         self.assertEqual(self.client.send_photo.await_count, 2)
-        self.assertIn("6/6", self.status())
-        self.assertIn("已发送 2 条，跳过 4 条", self.status())
+        self.assertIn("6/6", self.completed_summary)
+        self.assertIn("已发送 2 条 · 已跳过 4 条", self.completed_summary)
 
     async def test_text_is_sent_not_edited_and_keeps_reply_and_topic(self):
         entity = MessageEntity(type=MessageEntityType.BOLD, offset=0, length=2)
@@ -239,7 +246,7 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
             ["photo-42", "photo-43", "photo-44"],
         )
         self.client.send_photo.assert_not_called()
-        self.assertIn("已发送 3 条", self.status())
+        self.assertIn("已发送 3 条", self.completed_summary)
 
     async def test_album_boundaries_do_not_copy_outside_range(self):
         sources = [self.photo(mid, album="group") for mid in (41, 42, 43, 44, 45)]
@@ -249,7 +256,7 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         await module.linkcopy(self.client, self.command)
         media = self.client.send_media_group.call_args.kwargs["media"]
         self.assertEqual([item.media for item in media], ["photo-42", "photo-43", "photo-44"])
-        self.assertIn("3/3", self.status())
+        self.assertIn("3/3", self.completed_summary)
 
     async def test_single_member_at_album_boundary_uses_single_send(self):
         sources = [self.photo(mid, album="group") for mid in (41, 42, 43)]
@@ -275,7 +282,7 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         self.client.download_media.side_effect = self.downloader
         await module.linkcopy(self.client, self.command)
         self.assertEqual(self.client.send_photo.await_count, 4)
-        self.assertIn("已发送 3 条", self.status())
+        self.assertIn("已发送 3 条", self.completed_summary)
         path = self.client.download_media.call_args.kwargs["file_name"]
         self.assertFalse(Path(path).exists())
 
@@ -400,9 +407,10 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         self.batch([self.photo(mid) for mid in range(42, 45)])
         with patch.object(module, "BATCH_STATUS_INTERVAL", 0):
             await module.linkcopy(self.client, self.command)
-        self.assertTrue(any("正在批量复制" in call.args[2]
-                            for call in self.client.edit_message_text.call_args_list))
-        self.assertIn("批量复制完成", self.status())
+        self.assertIn("批量复制中", self.status())
+        self.assertIn("已处理 2/3", self.status())
+        self.client.delete_messages.assert_awaited_once()
+        self.assertIn("已处理 3/3", self.completed_summary)
 
     def test_private_resume_link(self):
         link = module.parse_link("https://t.me/c/1234567890/42")

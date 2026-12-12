@@ -82,7 +82,8 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_messages.side_effect = None
         self.client.get_messages.return_value = source
 
-    async def downloader(self, message, file_name):
+    async def downloader(self, message, file_name, progress):
+        inspect.signature(Client.download_media).bind(self.client, message, file_name=file_name, progress=progress)
         path = Path(file_name)
         path.write_bytes(b"test-media")
         return str(path)
@@ -185,7 +186,7 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         self.client.download_media.side_effect = self.downloader
         await module.linkcopy(self.client, self.command)
         path = self.client.send_photo.call_args.kwargs["photo"]
-        self.assertIn("linkcopy-", path)
+        self.assertIn(".work/linkcopy/transfer-", path)
         self.assertFalse(Path(path).exists())
         self.assertEqual(self.client.send_photo.await_count, 2)
         self.assertEqual(
@@ -253,15 +254,21 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_media_group.return_value = [second, first]
         self.reject_first_send("send_media_group")
         self.client.download_media.side_effect = self.downloader
-        await module.linkcopy(self.client, self.command)
+        with patch.object(module, "_send_album_raw", return_value=[Message(id=100)]) as upload:
+            await module.linkcopy(self.client, self.command)
         media = self.client.send_media_group.call_args.kwargs["media"]
         self.assertEqual(len(media), 2)
         self.assertIsInstance(media[0], InputMediaPhoto)
         self.assertEqual(media[0].caption, "标题")
         self.assertEqual(media[0].caption_entities, [entity])
-        self.assertNotEqual(media[0].media, media[1].media)
-        self.assertTrue(all(not Path(item.media).exists() for item in media))
-        self.assertEqual(self.client.send_media_group.await_count, 2)
+        self.assertEqual([item.media for item in media], ["photo-41", "photo-42"])
+        self.client.send_media_group.assert_awaited_once()
+        upload.assert_awaited_once()
+        self.assertEqual(upload.call_args.args[1], [first, second])
+        paths = upload.call_args.args[3]
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertTrue(all(not Path(path).exists() for path in paths))
+        self.client.delete_messages.assert_awaited_once()
         self.client.send_photo.assert_not_called()
 
     async def test_protected_album_reuses_files_without_downloading(self):
@@ -381,10 +388,10 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         self.reject_first_send("send_media_group")
         paths = []
 
-        async def download(message, file_name):
+        async def download(message, file_name, progress):
             if paths:
                 raise OSError("disk full")
-            paths.append(await self.downloader(message, file_name))
+            paths.append(await self.downloader(message, file_name, progress))
             return paths[-1]
 
         self.client.download_media.side_effect = download
@@ -425,7 +432,7 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         self.client.delete_messages.side_effect = errors.MessageDeleteForbidden()
         await module.linkcopy(self.client, self.command)
         self.client.send_photo.assert_awaited_once()
-        self.assertIn("内容已发送", self.client.edit_message_text.call_args.args[2])
+        self.assertIn("复制完成，进度消息删除失败", self.client.edit_message_text.call_args.args[2])
 
     async def test_video_metadata_uses_supported_arguments(self):
         source = Message(
