@@ -374,6 +374,56 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已发送 2 条", self.status())
         self.assertIn("https://t.me/example/44", self.status())
 
+    async def test_cancel_during_flood_wait_prevents_text_and_media_retry(self):
+        for source, method in ((Message(id=42, text="text"), self.client.send_message),
+                               (self.photo(42), self.client.send_photo)):
+            self.batch([source], 42, 42)
+            rejected = asyncio.Event()
+
+            async def reject(**kwargs):
+                rejected.set()
+                raise errors.FloodWait(30)
+
+            method.side_effect = reject
+            task = asyncio.create_task(module.linkcopy(self.client, self.command))
+            try:
+                await asyncio.wait_for(rejected.wait(), timeout=1)
+                cancel = Message(id=8, chat=self.command.chat, outgoing=True, client=self.client)
+                cancel.arguments = "cancel"
+                await module.linkcopy(self.client, cancel)
+                await asyncio.wait_for(task, timeout=1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            method.assert_awaited_once()
+            self.assertIn("批量复制已停止", self.status())
+            self.assertIn("已发送 0 条", self.status())
+            self.assertIn("https://t.me/example/42", self.status())
+            self.assertFalse(module._batches)
+
+    def test_cursor_keeps_gaps_before_out_of_order_album_members(self):
+        state = module.BatchState(module.MessageLink("example", 42), module.MessageLink("example", 45))
+        state.handled.update({42, 44})
+        self.assertEqual(state.next_id, 43)
+        state.handled.add(43)
+        self.assertEqual(state.next_id, 45)
+        state.handled.add(45)
+        self.assertIsNone(state.next_id)
+
+    async def test_low_disk_space_stops_before_downloading_album(self):
+        sources = [self.photo(mid, album="group") for mid in (42, 43)]
+        self.batch(sources)
+        self.client.get_media_group.side_effect = None
+        self.client.get_media_group.return_value = sources
+        self.reject_first_send("send_media_group")
+        with patch.object(module, "disk_usage") as usage:
+            usage.return_value.free = 15
+            await module.linkcopy(self.client, self.command)
+        self.client.download_media.assert_not_called()
+        self.assertIn("磁盘空间不足", self.status())
+        self.assertFalse(module._downloads)
+
     async def test_cancel_wakes_pacing_delay(self):
         state = module.BatchState(module.MessageLink("example", 1), module.MessageLink("example", 3))
         with patch.object(module, "BATCH_DELAY", 60):

@@ -1,5 +1,7 @@
 import asyncio
 import inspect
+import os
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import test_linkcopy
+from plugin_support import AsyncPluginTestCase
 from pyrogram import Client, errors, raw
 from pyrogram.file_id import FileId, FileType
 from pyrogram.session import Session
@@ -15,7 +18,7 @@ from pyrogram.types import Message, Video
 module = test_linkcopy.module
 
 
-class LinkCopyDownloadTests(unittest.IsolatedAsyncioTestCase):
+class LinkCopyDownloadTests(AsyncPluginTestCase):
     reject_first_send = test_linkcopy.LinkCopyTests.reject_first_send
     set_source = test_linkcopy.LinkCopyTests.set_source
 
@@ -331,6 +334,53 @@ class LinkCopyDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["file_name"], "original.mp4")
         self.assertTrue(kwargs["supports_streaming"])
         self.client.delete_messages.assert_awaited_once()
+
+    @unittest.skipUnless(module.fcntl and module.rmtree.avoids_symlink_attacks, '需要目录锁')
+    def test_sweep_keeps_locked_fresh_unrelated_and_symlink(self):
+        expired, busy, fresh, other, link = [self.directory / name for name in (
+            'transfer-aaaaaaaa', 'transfer-bbbbbbbb', 'transfer-cccccccc', 'unrelated', 'transfer-dddddddd')]
+        for path in (expired, busy, fresh, other):
+            path.mkdir()
+            (path / 'item').write_bytes(b'data')
+            if path != fresh:
+                os.utime(path, (1, 1))
+        link.symlink_to(other, target_is_directory=True)
+        with module._transfer_lease(busy):
+            module._sweep_transfers(self.directory)
+        self.assertFalse(expired.exists())
+        for path in (busy, fresh, other, link):
+            self.assertTrue((path / 'item').exists())
+
+    async def test_cancel_waits_for_pending_disk_write(self):
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        original = module._write_at
+
+        def blocked_write(*args):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(2)
+            original(*args)
+
+        with (self.directory / 'chunk').open('wb') as output, patch.object(module, '_write_at', blocked_write):
+            task = asyncio.create_task(module._write_chunk(output, asyncio.Lock(), 0, b'chunk'))
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual((self.directory / 'chunk').read_bytes(), b'chunk')
+
+    async def test_single_command_progress_is_coalesced_across_files(self):
+        key = self.command.chat.id, self.command.id
+        with patch.dict(module._active, {key: module.CopyProgress()}):
+            for label in ('下载', '缩略图', '上传'):
+                await module.TransferProgress(self.command, label).update(1, 20)
+            self.client.edit_message_text.assert_awaited_once()
+            await module._transfer_status(self.command, '清理失败', force=True)
+            self.assertEqual(self.client.edit_message_text.await_count, 2)
 
     async def test_progress_shows_parallelism_percentage_and_speed(self):
         self.enterContext(patch.object(module, "DOWNLOAD_STATUS_INTERVAL", 0))

@@ -3,6 +3,7 @@ from io import BytesIO
 from unittest.mock import AsyncMock, patch
 
 import test_linkcopy
+from plugin_support import AsyncPluginTestCase
 from pyrogram import errors, raw
 from pyrogram.enums import ChatType, MessageEntityType
 from pyrogram.types import Chat, Message
@@ -10,7 +11,7 @@ from pyrogram.types import Chat, Message
 module = test_linkcopy.module
 
 
-class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
+class LinkCopyCommentTests(AsyncPluginTestCase):
     photo = test_linkcopy.LinkCopyTests.photo
     set_source = test_linkcopy.LinkCopyTests.set_source
 

@@ -21,8 +21,11 @@ class AutoDeleteTests(unittest.TestCase):
     def setUp(self):
         self.assertIsInstance(sqlite, SqliteDict)
         sqlite.clear()
-        module.scheduler.clear_all_jobs()
-        self.scheduler = module.scheduler
+        module._name_cache.clear()
+        self.scheduler = module.AutoDeleteScheduler()
+        scheduler_patch = patch.object(module, "scheduler", self.scheduler)
+        scheduler_patch.start()
+        self.addCleanup(scheduler_patch.stop)
 
     def add_job(self, mid=1, source="chat"):
         job = module.DeleteJob(1, -1001234567890, mid, source)
@@ -84,7 +87,7 @@ class AutoDeleteTests(unittest.TestCase):
         self.scheduler._pop_expired(1)
         for mid in range(2, 150):
             self.add_job(mid, "global")
-        self.scheduler.remove_jobs(source="global")
+        asyncio.run(self.scheduler.remove_jobs(source="global"))
         self.assertFalse(self.scheduler.job_heap)
         self.assertIs(self.scheduler.live[inflight.key], inflight)
         self.scheduler._retry_job(inflight, 5)
@@ -93,7 +96,7 @@ class AutoDeleteTests(unittest.TestCase):
     def test_expired_jobs_remain_cancellable(self):
         jobs = [self.add_job(mid) for mid in range(1, 202)]
         self.assertEqual(len(self.scheduler._pop_expired(2)), 201)
-        self.assertEqual(self.scheduler.remove_jobs(source="chat"), 201)
+        self.assertEqual(asyncio.run(self.scheduler.remove_jobs(source="chat")), 201)
         for job in jobs:
             self.scheduler._retry_job(job, 10)
         self.assertFalse(self.scheduler.live)
@@ -109,6 +112,105 @@ class AutoDeleteTests(unittest.TestCase):
         self.scheduler._retry_job(job, 10)
         self.assertFalse(self.scheduler.live)
         self.assertNotIn(module._job_key(job.chat_id, job.message_id), sqlite)
+
+    def test_failed_reset_is_retried_before_restoring_jobs(self):
+        job = self.add_job()
+        key = module._job_key(*job.key)
+        sqlite[module._timer_key(0)] = 60
+        sqlite["another_plugin"] = True
+        with patch.object(self.scheduler, "_db_del", side_effect=OSError("locked")):
+            result = asyncio.run(module._handle_reset("reset confirm"))
+        self.assertIn("重置未完成", result)
+        self.assertTrue(sqlite[module._RESET_KEY])
+        self.assertIn(key, sqlite)
+        self.assertFalse(self.scheduler.live)
+        restored = module.AutoDeleteScheduler()
+        asyncio.run(restored.init())
+        self.assertFalse(restored.live)
+        self.assertFalse(restored.reset_pending)
+        self.assertEqual(list(sqlite.keys()), ["another_plugin"])
+
+    def test_interrupted_reset_clears_orphaned_and_legacy_jobs_on_restart(self):
+        async def check():
+            self.add_job()
+            sqlite["autodel.job.123.-321.42"] = True
+            sqlite["autodel.idx.-321"] = True
+            module._set_excluded(-321, True)
+            task = asyncio.create_task(self.scheduler.reset())
+            await asyncio.sleep(0)
+            self.assertTrue(sqlite[module._RESET_KEY])
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            restored = module.AutoDeleteScheduler()
+            await restored.init()
+            self.assertTrue(restored.ready.is_set())
+            self.assertFalse(restored.live)
+            self.assertFalse(list(sqlite.keys()))
+
+        asyncio.run(check())
+
+    def test_bulk_cancel_yields_and_protects_replacement(self):
+        async def check():
+            first, second, third = (self.add_job(mid) for mid in (1, 2, 3))
+            task = asyncio.create_task(self.scheduler.remove_jobs())
+            await asyncio.sleep(0)
+            self.assertNotIn(first.key, self.scheduler.live)
+            self.assertTrue(second.finished)
+            replacement = self.add_job(3)
+            client = SimpleNamespace(delete_messages=AsyncMock())
+            await self.scheduler._dispatch(client, [second, third])
+            client.delete_messages.assert_not_awaited()
+            await task
+            self.assertIs(self.scheduler.live[third.key], replacement)
+            self.assertIn(module._job_key(*third.key), sqlite)
+
+        with patch.object(module, "_CLEANUP_BATCH_SIZE", 1):
+            asyncio.run(check())
+
+    def test_bulk_sqlite_delete_and_recovery_are_scoped(self):
+        sqlite["other.plugin"] = 123
+        for mid in range(1, 9):
+            self.add_job(mid, 'global' if mid % 2 else 'chat')
+        self.assertIsNotNone(module._job_table())
+        restored = module.AutoDeleteScheduler()
+        with patch.object(module, '_RESTORE_BATCH_SIZE', 2), patch.object(sqlite, 'get', wraps=sqlite.get) as get:
+            asyncio.run(restored.init())
+            self.assertEqual(get.call_count, 1)  # 只读重置标记，任务按页读取。
+        self.assertEqual(len(restored.live), 8)
+        with patch.object(sqlite.conn, 'execute', wraps=sqlite.conn.execute) as execute:
+            asyncio.run(restored.remove_jobs(source='global'))
+            deletes = [c for c in execute.call_args_list if str(c.args[0]).startswith('DELETE')]
+            self.assertEqual(len(deletes), 1)
+        self.assertEqual(sqlite['other.plugin'], 123)
+        again = module.AutoDeleteScheduler()
+        with patch.object(module, '_job_table', return_value=None):
+            asyncio.run(again.init())
+        self.assertEqual(sorted(j.message_id for j in again.live.values()), [2, 4, 6, 8])
+
+    def test_name_cache_expires_and_does_not_store_failures(self):
+        client = SimpleNamespace(get_chat=AsyncMock(side_effect=[OSError(), SimpleNamespace(title='甲'), SimpleNamespace(title='乙')]))
+        async def check():
+            self.assertIn('未知', await module._fetch_chat_name(client, 1))
+            self.assertIn('甲', await module._fetch_chat_name(client, 1))
+            self.assertIn('甲', await module._fetch_chat_name(client, 1))
+            module._name_cache[1] = (0, 'expired')
+            self.assertIn('乙', await module._fetch_chat_name(client, 1))
+            self.assertEqual(client.get_chat.await_count, 3)
+        asyncio.run(check())
+
+    def test_panel_limits_utf16_length_even_with_long_titles(self):
+        for i in range(1, 41):
+            cid = -1000000000000 - i
+            if i <= 20:
+                module._set_timer(cid, 60)
+            else:
+                module._set_excluded(cid, True)
+        client = SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="😀" * 100)))
+        text = asyncio.run(module._build_status_text(client, -1001234567890))
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        self.assertIn("当前聊天", text)
+        self.assertIn("未显示", text)
 
     def test_completion_does_not_remove_replacement(self):
         old = self.add_job()
@@ -136,7 +238,7 @@ class AutoDeleteTests(unittest.TestCase):
         global_job = self.add_job(1, "global")
         chat_job = self.add_job(2, "chat")
         self.scheduler._pop_expired(2)
-        module._handle_exclude([global_job.chat_id], True)
+        asyncio.run(module._handle_exclude([global_job.chat_id], True))
         self.scheduler._retry_job(global_job, 10)
         self.assertNotIn(global_job.key, self.scheduler.live)
         self.assertIs(self.scheduler.live[chat_job.key], chat_job)

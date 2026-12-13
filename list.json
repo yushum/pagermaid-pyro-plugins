@@ -2,30 +2,30 @@
   "list": [
     {
       "name": "autodelplus",
-      "version": "1.7",
+      "version": "1.8",
       "section": "chat",
       "maintainer": "yusum",
-      "size": "37.09 kb",
+      "size": "41.17 kb",
       "supported": true,
       "des_short": "自动删除消息插件",
       "des": "设置当前聊天/全局的消息自动删除定时，支持排除特定聊天及远程管理。"
     },
     {
       "name": "summarize_user",
-      "version": "1.9",
+      "version": "2.0",
       "section": "chat",
       "maintainer": "yusum",
-      "size": "47.41 kb",
+      "size": "53.46 kb",
       "supported": true,
       "des_short": "用户画像生成插件",
-      "des": "读取指定用户的发言，通过 OpenAI 兼容 API 分析话题和表达特征，支持远程群组、分段分析及取消，结果在当前对话显示。请在收藏夹设置密钥和 API 地址。发言会发送到配置的 API 服务，分析结果仅供参考。"
+      "des": "读取指定用户的发言，通过 OpenAI 兼容 API 分析话题和表达特征，支持远程群组、分段分析、费用估算与取消，大型任务需确认，结果在当前对话显示。请在收藏夹设置密钥和 API 地址。发言会发送到配置的 API 服务，分析结果仅供参考。"
     },
     {
       "name": "linkcopy",
-      "version": "1.9",
+      "version": "2.0",
       "section": "chat",
       "maintainer": "yusum",
-      "size": "52.15 kb",
+      "size": "56.04 kb",
       "supported": true,
       "des_short": "按消息链接复制文字和媒体",
       "des": "使用 ,linkcopy <起始链接> [结束链接] 复制文字和媒体，区间最多处理 1000 个消息 ID。单个频道帖子链接加 -c（或 --comments）同时复制原频道和关联讨论组身份发出的评论。支持相册、来源视频封面、Topic、单条评论和同一帖子的评论区间，也可回复含链接的消息。-s（--single）逐条复制，-v（--video-only）只发指定视频，不带配文或独立封面。cancel 停止批量任务或下载。区间加 --checkpoint 保存断点，resume 查看续传命令。显示批量计数及文件传输进度，完成后自动删除进度消息。媒体优先复用文件引用，明确被拒绝后下载重传；大文件支持最多 4 路并行下载。需要当前账号能够读取来源。"

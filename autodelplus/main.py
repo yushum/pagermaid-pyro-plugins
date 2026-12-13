@@ -21,10 +21,11 @@ import asyncio
 import contextlib
 import heapq
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from sqlitedict import SqliteDict
 from pyrogram import errors as pyrogram_errors, filters
 from pyrogram.errors import FloodWait
 from pyrogram.handlers import MessageHandler
@@ -46,6 +47,8 @@ _KEY_PREFIX = "autodel"        # 定时器键: autodel.{cid} → int (秒)
 _EXCL_PREFIX = "autodel.excl"  # 排除键:   autodel.excl.{cid} → True
 _JOB_PREFIX = "autodel.job"    # 任务键:   autodel.job.{cid}.{mid} → dict
 _LEGACY_IDX_PREFIX = "autodel.idx"  # 旧版本索引键，迁移时清除
+_RESET_KEY = "autodel.reset_pending"
+_CLEANUP_BATCH_SIZE = 100
 _GLOBAL_CID = 0                # 全局定时使用的虚拟 chat id
 
 # 任务来源（决定 cancel/exclude 时的精确清理范围）
@@ -68,6 +71,9 @@ _MAX_RETRIES = 3               # 未知错误的最大重试次数
 _MAX_FLOOD_RETRIES = 10        # FloodWait 重排上限，防止无限循环
 _NAME_FETCH_TIMEOUT = 1.5      # 获取聊天名称的超时（秒）
 _NAME_FETCH_CONCURRENCY = 5    # 并发获取聊天名称的信号量
+_NAME_CACHE_TTL = 300
+_NAME_CACHE_LIMIT = 256
+_name_cache = OrderedDict()
 
 # 删除失败时应直接放弃任务的 Pyrogram 异常类型（按类型匹配，杜绝字符串嗅探）。
 # 使用 getattr 防御性获取，兼容不同 Pyrogram fork 的类名差异。
@@ -167,33 +173,58 @@ def _set_excluded(cid: int, excluded: bool) -> None:
         del sqlite[key]
 
 
-def _scan_keys(prefix: str) -> List[Tuple[str, int]]:
-    """扫描形如 {prefix}.{cid} 的键。依赖 int() 解析天然过滤掉更深层级的键。"""
-    prefix_dot = f"{prefix}."
-    results = []
-    try:
-        for key in sqlite.keys():
-            if isinstance(key, str) and key.startswith(prefix_dot):
-                try:
-                    cid = int(key[len(prefix_dot):])
-                    results.append((key, cid))
-                except (ValueError, TypeError):
-                    continue
-    except Exception as e:
-        logs.error(f"[autodel] 扫描数据库键 {prefix} 时发生异常: {e}", exc_info=True)
-    return results
+def _job_table():
+    # 只对标准字符串键的 SqliteDict 使用其已有的工作线程和连接；不另开连接或更改事务配置。
+    if (isinstance(sqlite, SqliteDict) and sqlite.flag != 'r'
+            and sqlite.encode_key(_JOB_PREFIX) == _JOB_PREFIX
+            and callable(getattr(sqlite.conn, 'select', None))
+            and callable(getattr(sqlite.conn, 'execute', None))):
+        return '"' + sqlite.tablename.replace('"', '""') + '"'
+    return None
 
-def _get_all_timers() -> List[Tuple[int, int]]:
-    results = []
-    for key, cid in _scan_keys(_KEY_PREFIX):
-        seconds = sqlite.get(key, 0)
-        if isinstance(seconds, int) and seconds > 0:
-            results.append((cid, seconds))
-    return results
 
-def _get_all_excluded() -> List[int]:
-    return [cid for key, cid in _scan_keys(_EXCL_PREFIX)
-            if sqlite.get(key, False)]
+def _restore_pages():
+    table = _job_table()
+    for prefix in (_JOB_PREFIX, _LEGACY_IDX_PREFIX):
+        if not table:
+            keys = [k for k in sqlite.keys() if isinstance(k, str) and k.startswith(prefix + '.')]
+            for start in range(0, len(keys), _RESTORE_BATCH_SIZE):
+                yield keys[start:start + _RESTORE_BATCH_SIZE], None
+            continue
+        # 键集分页避免 OFFSET 在迁移、删除旧键时跳过任务，也不读取其他插件的值。
+        after = prefix
+        while True:
+            rows = list(sqlite.conn.select(
+                f'SELECT key, value FROM {table} WHERE key > ? AND key GLOB ? ORDER BY key LIMIT ?',
+                (after, prefix + '.*', _RESTORE_BATCH_SIZE),
+            ))
+            if not rows:
+                break
+            after = rows[-1][0]
+            page = dict(rows)
+            yield page.keys(), page
+            if len(rows) < _RESTORE_BATCH_SIZE:
+                break
+
+
+def _settings_keys(include_jobs=False):
+    """一次扫描插件键；扫描失败必须上报，不能当作空设置。"""
+    timers, excluded, jobs = [], [], []
+    for key in sqlite.keys():
+        if not isinstance(key, str):
+            continue
+        if include_jobs and key.startswith((f"{_JOB_PREFIX}.", f"{_LEGACY_IDX_PREFIX}.")):
+            jobs.append(key)
+            continue
+        prefix, _, suffix = key.rpartition(".")
+        if prefix not in (_KEY_PREFIX, _EXCL_PREFIX):
+            continue
+        try:
+            cid = int(suffix)
+        except ValueError:
+            continue
+        (timers if prefix == _KEY_PREFIX else excluded).append((key, cid))
+    return timers, excluded, jobs
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -343,6 +374,8 @@ class AutoDeleteScheduler:
         self.wakeup = asyncio.Event()
         self.ready = asyncio.Event()
         self.ready.set()
+        self.reset_pending = False
+        self.reset_lock = asyncio.Lock()
         self.worker_task: Optional[asyncio.Task] = None
 
     # ── 生命周期 ──
@@ -362,19 +395,18 @@ class AutoDeleteScheduler:
     async def init(self) -> None:
         """分批恢复；管理命令等待恢复完成，新消息仍可直接入队。"""
         self.ready.clear()
-        keys = [key for key in sqlite.keys() if isinstance(key, str)
-                and key.startswith((f"{_JOB_PREFIX}.", f"{_LEGACY_IDX_PREFIX}."))]
-        for start in range(0, len(keys), _RESTORE_BATCH_SIZE):
-            if start:
-                await asyncio.sleep(0)
-            for job in self._load_jobs_from_db(keys[start:start + _RESTORE_BATCH_SIZE]):
+        if sqlite.get(_RESET_KEY):
+            await self.reset()
+        for keys, page in _restore_pages():
+            for job in self._load_jobs_from_db(keys, page):
                 if job.key not in self.live:
                     self.live[job.key] = job
                     self.chat_counts[job.chat_id] += 1
+            await asyncio.sleep(0)
         self._rebuild_heap()
         self.ready.set()
 
-    def _load_jobs_from_db(self, keys=None) -> List[DeleteJob]:
+    def _load_jobs_from_db(self, keys=None, page=None) -> List[DeleteJob]:
         """加载全部任务；顺带迁移 v1 (含时间戳键) 与清理 v2 遗留索引键。"""
         jobs: List[DeleteJob] = []
         legacy_keys: List[str] = []
@@ -389,7 +421,7 @@ class AutoDeleteScheduler:
                     if len(parts) == 4:  # v2/v3: autodel.job.{cid}.{mid}
                         try:
                             cid, mid = int(parts[2]), int(parts[3])
-                            data = sqlite.get(key)
+                            data = sqlite.decode(page[key]) if page is not None else sqlite.get(key)
                             if cid == _GLOBAL_CID or mid <= 0 or not isinstance(data, dict):
                                 raise ValueError
                             jobs.append(DeleteJob.from_dict(cid, mid, data))
@@ -407,8 +439,9 @@ class AutoDeleteScheduler:
                             continue
                         job = DeleteJob(due_at=ts, chat_id=cid,
                                         message_id=mid, source=_SOURCE_CHAT)
-                        jobs.append(job)
-                        sqlite[_job_key(cid, mid)] = job.to_dict()
+                        if job.key not in self.live and _job_key(cid, mid) not in sqlite:
+                            jobs.append(job)
+                            sqlite[_job_key(cid, mid)] = job.to_dict()
                         legacy_keys.append(key)
                     else:
                         logs.warning(f"[autodel] 已清理无法识别的任务键: {key}")
@@ -449,31 +482,51 @@ class AutoDeleteScheduler:
         sqlite[_job_key(job.chat_id, job.message_id)] = job.to_dict()
         return True
 
-    def _db_del(self, cid: int, mid: int) -> None:
-        with contextlib.suppress(KeyError):
-            del sqlite[_job_key(cid, mid)]
+    def _db_del(self, keys):
+        table = _job_table() if len(keys) > 1 else None
+        if table:
+            placeholders = ','.join('?' for _ in keys)
+            sqlite.conn.execute(f'DELETE FROM {table} WHERE key IN ({placeholders})', keys)
+            if sqlite.autocommit:
+                sqlite.commit()
+        else:
+            for key in keys:
+                with contextlib.suppress(KeyError):
+                    del sqlite[key]
 
-    def _forget(self, cid: int, mid: int) -> None:
-        """从内存与 DB 中彻底移除一个任务。"""
-        self._db_del(cid, mid)
-        job = self.live.pop((cid, mid), None)
-        if job is not None:
-            self.chat_counts[cid] -= 1
-            if self.chat_counts[cid] <= 0:
-                del self.chat_counts[cid]
+    def _finish_jobs(self, jobs):
+        current = [j for j in jobs if self.live.get(j.key) is j]
+        if not current:
+            return
+        for job in current:
+            job.finished = True
+        self._db_del([_job_key(*j.key) for j in current])
+        for job in current:
+            del self.live[job.key]
+            self.chat_counts[job.chat_id] -= 1
+            if not self.chat_counts[job.chat_id]:
+                del self.chat_counts[job.chat_id]
 
     def _finish_job(self, job: DeleteJob) -> None:
-        if self.live.get(job.key) is job:
-            job.finished = True
-            self._forget(job.chat_id, job.message_id)
+        self._finish_jobs([job])
+
+    def _retry_jobs(self, retries):
+        updates = {}
+        now = int(time.time())
+        for job, delay in retries:
+            if not job.finished and self.live.get(job.key) is job:
+                job.due_at = now + delay
+                heapq.heappush(self.job_heap, job)
+                updates[_job_key(*job.key)] = job.to_dict()
+        if updates:
+            self.wakeup.set()
+            sqlite.update(updates)
 
     def _retry_job(self, job: DeleteJob, delay: int) -> None:
-        if self.live.get(job.key) is job:
-            job.due_at = int(time.time()) + delay
-            self.add_job(job)
+        self._retry_jobs([(job, delay)])
 
-    def remove_jobs(self, cids: Optional[List[int]] = None,
-                    source: Optional[str] = None) -> int:
+    async def remove_jobs(self, cids: Optional[List[int]] = None,
+                          source: Optional[str] = None) -> int:
         """按聊天与来源精确清理排队任务。
 
         cids=None 表示所有聊天；source=None 表示不限来源。
@@ -481,31 +534,52 @@ class AutoDeleteScheduler:
         """
         cid_set = set(cids) if cids is not None else None
         victims = [
-            key for key, job in self.live.items()
+            job for job in self.live.values()
             if (cid_set is None or job.chat_id in cid_set)
             and (source is None or job.source == source)
         ]
-        for cid, mid in victims:
-            self._forget(cid, mid)
-        if victims:
-            self._compact_heap()
-            self.wakeup.set()
+        # 首次让出控制权前禁止整批再分发；清理时按对象身份保护同键新任务。
+        for job in victims:
+            job.finished = True
+        try:
+            for start in range(0, len(victims), _CLEANUP_BATCH_SIZE):
+                if start:
+                    await asyncio.sleep(0)
+                self._finish_jobs(victims[start:start + _CLEANUP_BATCH_SIZE])
+        finally:
+            if victims:
+                self._compact_heap()
+                self.wakeup.set()
         return len(victims)
 
-    def clear_all_jobs(self) -> None:
-        """清空内存态并删除 DB 中所有任务键（含孤儿键）。"""
+    async def reset(self) -> Tuple[int, int, int]:
+        """先持久化重置意图；中途退出或清理失败时，下次启动先补清再恢复。"""
+        if self.reset_lock.locked():
+            raise RuntimeError("正在重置")
+        async with self.reset_lock:
+            sqlite[_RESET_KEY] = True
+            self.reset_pending = True
+            return await self._finish_reset()
+
+    async def _finish_reset(self) -> Tuple[int, int, int]:
         self.job_heap.clear()
         self.live.clear()
         self.chat_counts.clear()
-        job_prefix = f"{_JOB_PREFIX}."
-        try:
-            for key in list(sqlite.keys()):
-                if isinstance(key, str) and key.startswith(job_prefix):
-                    with contextlib.suppress(KeyError):
-                        del sqlite[key]
-        except Exception as e:
-            logs.error(f"[autodel] 清空任务键时发生异常: {e}", exc_info=True)
         self.wakeup.set()
+        sqlite.commit()
+        timers, excluded, jobs = await asyncio.to_thread(_settings_keys, True)
+        keys = [key for key, _ in timers + excluded] + jobs
+        for start in range(0, len(keys), _CLEANUP_BATCH_SIZE):
+            if start:
+                await asyncio.sleep(0)
+            self._db_del(keys[start:start + _CLEANUP_BATCH_SIZE])
+        remaining = await asyncio.to_thread(_settings_keys, True)
+        if any(remaining):
+            raise RuntimeError("重置后仍有未清理的键")
+        del sqlite[_RESET_KEY]
+        sqlite.commit()
+        self.reset_pending = False
+        return len(timers), len(excluded), len(jobs)
 
     # ── 消费循环 ──
 
@@ -563,9 +637,7 @@ class AutoDeleteScheduler:
             raise
 
     async def _process_batch(self, client, cid: int, jobs: List[DeleteJob]) -> None:
-        for job in jobs:
-            if job.finished:
-                self._finish_job(job)
+        self._finish_jobs(j for j in jobs if j.finished)
         jobs = [job for job in jobs if self.live.get(job.key) is job]
         if not jobs:
             return
@@ -575,6 +647,7 @@ class AutoDeleteScheduler:
         except FloodWait as e:
             # 重排而非阻塞 worker；设上限防止无限循环
             wait = int(getattr(e, "value", 5) or 5)
+            retries = []
             for job in jobs:
                 job.flood_count += 1
                 if job.flood_count > _MAX_FLOOD_RETRIES:
@@ -584,7 +657,8 @@ class AutoDeleteScheduler:
                     )
                     self._finish_job(job)
                 else:
-                    self._retry_job(job, wait + 1)
+                    retries.append((job, wait + 1))
+            self._retry_jobs(retries)
         except _DROP_ERRORS as e:
             if len(jobs) > 1 and type(e).__name__ in (
                 "MessageDeleteForbidden", "MessageIdInvalid", "MessageIdsEmpty",
@@ -594,9 +668,9 @@ class AutoDeleteScheduler:
                     await self._process_batch(client, cid, [job])
             else:
                 logs.info(f"[autodel] 放弃聊天 {cid} 的 {len(jobs)} 个任务: {type(e).__name__}")
-                for job in jobs:
-                    self._finish_job(job)
+                self._finish_jobs(jobs)
         except Exception as e:
+            retries = []
             # 网络故障等整批退避；只有明确的消息级拒绝才需要拆分。
             for job in jobs:
                 job.retry_count += 1
@@ -608,12 +682,10 @@ class AutoDeleteScheduler:
                     self._finish_job(job)
                 else:
                     backoff = 5 * (3 ** (job.retry_count - 1))
-                    self._retry_job(job, backoff)
+                    retries.append((job, backoff))
+            self._retry_jobs(retries)
         else:
-            for job in jobs:
-                job.finished = True
-            for job in jobs:
-                self._finish_job(job)
+            self._finish_jobs(jobs)
 
 
 scheduler = AutoDeleteScheduler()
@@ -633,19 +705,6 @@ async def stop_autodel_scheduler():
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-
-
-def _clear_all() -> Tuple[int, int]:
-    """清除所有自动删除设置（定时器 + 排除标记 + 排队任务）。"""
-    timer_entries = _scan_keys(_KEY_PREFIX)
-    excl_entries = _scan_keys(_EXCL_PREFIX)
-
-    for key, _ in timer_entries + excl_entries:
-        with contextlib.suppress(KeyError):
-            del sqlite[key]
-
-    scheduler.clear_all_jobs()
-    return len(timer_entries), len(excl_entries)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -683,10 +742,20 @@ def _build_help_text() -> str:
 async def _fetch_chat_name(client, cid: int) -> str:
     if cid == _GLOBAL_CID:
         return "全局"
+    cached = _name_cache.get(cid)
+    if cached and cached[0] > time.monotonic():
+        _name_cache.move_to_end(cid)
+        return cached[1]
     try:
         chat = await asyncio.wait_for(client.get_chat(cid), timeout=_NAME_FETCH_TIMEOUT)
-        name = _escape_md(chat.title or chat.first_name or "未知聊天")
-        return f"{name} (`{cid}`)"
+        name = " ".join((chat.title or chat.first_name or "未知聊天").split())
+        name = _escape_md(name if len(name) <= 40 else name[:39] + "…")
+        label = f"{name} (`{cid}`)"
+        _name_cache[cid] = (time.monotonic() + _NAME_CACHE_TTL, label)
+        _name_cache.move_to_end(cid)
+        if len(_name_cache) > _NAME_CACHE_LIMIT:
+            _name_cache.popitem(last=False)
+        return label
     except Exception:
         return f"未知聊天 (`{cid}`)"
 
@@ -717,7 +786,9 @@ async def _build_status_text(client, current_cid: int) -> str:
     else:
         lines.append("  ▸ ⏱ 实际生效: **不自动删除**")
 
-    all_timers = _get_all_timers()
+    timer_keys, excluded_keys, _ = await asyncio.to_thread(_settings_keys)
+    all_timers = [(cid, seconds) for _, cid in timer_keys if (seconds := _get_timer(cid))]
+    all_excluded = {cid for _, cid in excluded_keys if _is_excluded(cid)}
     other_timers = [(c, s) for c, s in all_timers if c != _GLOBAL_CID and c != current_cid]
 
     # ── 并发获取聊天名称 ──
@@ -735,15 +806,14 @@ async def _build_status_text(client, current_cid: int) -> str:
         names_dict = dict(await asyncio.gather(*tasks))
 
         for cid, secs in other_timers[:_MAX_DISPLAY_ITEMS]:
-            excl_mark = " ✅排除" if _is_excluded(cid) else ""
+            excl_mark = " ✅排除" if cid in all_excluded else ""
             c_name = names_dict.get(cid, str(cid))
             lines.append(f"  ▸ {c_name}: {format_duration(secs)}{excl_mark}")
         if len(other_timers) > _MAX_DISPLAY_ITEMS:
             lines.append(f"  ... 及其他 {len(other_timers) - _MAX_DISPLAY_ITEMS} 个聊天")
 
-    all_excluded = _get_all_excluded()
     timer_cids = {cid for cid, _ in all_timers}
-    other_excluded = [c for c in all_excluded if c != current_cid and c not in timer_cids]
+    other_excluded = sorted(all_excluded - timer_cids - {current_cid})
 
     if other_excluded:
         lines.append("")
@@ -762,6 +832,12 @@ async def _build_status_text(client, current_cid: int) -> str:
         lines.append("")
         lines.append("ℹ️ 当前没有任何自动删除设置。")
 
+    # 按完整行截断，保留 Markdown 配对；按 UTF-16 计入 emoji 的额外长度。
+    used = 0
+    for index, line in enumerate(lines):
+        used += len(line.encode("utf-16-le")) // 2 + 1
+        if used > 4050:
+            return "\n".join(lines[:index] + ["… 面板过长，部分聊天未显示。"])
     return "\n".join(lines)
 
 
@@ -782,7 +858,7 @@ def _handle_set(target_cids: List[int], time_text: str,
         _set_timer(cid, seconds)
     return f"✅ 已设置{scope}自动删除: **{format_duration(seconds)}**"
 
-def _handle_cancel(target_cids: List[int], is_global: bool, is_remote: bool) -> str:
+async def _handle_cancel(target_cids: List[int], is_global: bool, is_remote: bool) -> str:
     cids = [_GLOBAL_CID] if is_global else target_cids
     scope = _scope_label(is_remote, is_global, len(cids))
 
@@ -790,23 +866,23 @@ def _handle_cancel(target_cids: List[int], is_global: bool, is_remote: bool) -> 
 
     if is_global:
         # 仅清理所有聊天中因全局规则产生的任务，不动聊天专属任务
-        scheduler.remove_jobs(cids=None, source=_SOURCE_GLOBAL)
+        await scheduler.remove_jobs(cids=None, source=_SOURCE_GLOBAL)
     else:
         # 仅清理这些聊天中的专属任务；已入队的全局任务不受影响，
         # 因为取消专属定时后聊天仍应受全局规则约束
-        scheduler.remove_jobs(cids=target_cids, source=_SOURCE_CHAT)
+        await scheduler.remove_jobs(cids=target_cids, source=_SOURCE_CHAT)
 
     if success:
         return f"✅ 已取消{scope}的自动删除任务（已清理排队队列）。"
     return f"⚠️ {scope}均未设置自动删除任务。"
 
-def _handle_exclude(target_cids: List[int], is_remote: bool) -> str:
+async def _handle_exclude(target_cids: List[int], is_remote: bool) -> str:
     scope = _scope_label(is_remote, False, len(target_cids))
     for cid in target_cids:
         _set_excluded(cid, True)
 
     # 只清理这些聊天中因全局规则产生的任务（不影响其他聊天、不动专属任务）
-    scheduler.remove_jobs(cids=target_cids, source=_SOURCE_GLOBAL)
+    await scheduler.remove_jobs(cids=target_cids, source=_SOURCE_GLOBAL)
 
     return f"✅ {scope}已排除，不再受全局自动删除规则影响（已清理全局排队任务）。"
 
@@ -824,9 +900,12 @@ async def _handle_reset(args: str) -> str:
             f"如需继续，请发送 `,{cmd} reset confirm`。"
         )
 
-    # 与任务状态变更在同一个事件循环中执行。
-    timer_count, excl_count = _clear_all()
-    if timer_count == 0 and excl_count == 0:
+    try:
+        timer_count, excl_count, job_count = await scheduler.reset()
+    except Exception:
+        logs.exception("[autodel] 重置未完成")
+        return "❌ 重置未完成，无法确认所有任务已清除。请检查数据库后重试 reset confirm。"
+    if not (timer_count or excl_count or job_count):
         return "ℹ️ 当前没有任何自动删除设置，无需清除。"
 
     parts = []
@@ -834,6 +913,8 @@ async def _handle_reset(args: str) -> str:
         parts.append(f"{timer_count} 个定时器")
     if excl_count > 0:
         parts.append(f"{excl_count} 个排除标记")
+    if job_count:
+        parts.append(f"{job_count} 个任务键")
     return f"✅ 已清除所有自动删除设置：{'、'.join(parts)}。"
 
 
@@ -865,6 +946,11 @@ async def auto_del(message: Message):
     except asyncio.TimeoutError:
         return await message.edit("⚠️ 删除任务尚未恢复完成，请稍后重试。")
 
+    if scheduler.reset_lock.locked():
+        return await message.edit("⚠️ 正在重置，请稍后重试。")
+    if scheduler.reset_pending and not args.startswith("reset"):
+        return await message.edit("⚠️ 重置尚未完成，请先重试 reset confirm。")
+
     if args.startswith("reset"):
         if is_remote:
             return await message.edit("❌ `reset` 是全局操作，不能与 `-c` 同时使用。")
@@ -875,7 +961,7 @@ async def auto_del(message: Message):
         return await message.edit(await _build_status_text(_get_client(message), panel_cid))
 
     if args == "exclude":
-        return await message.edit(_handle_exclude(target_cids, is_remote))
+        return await message.edit(await _handle_exclude(target_cids, is_remote))
     if args == "include":
         return await message.edit(_handle_include(target_cids, is_remote))
 
@@ -887,7 +973,7 @@ async def auto_del(message: Message):
         return await message.edit("❌ `global` 和 `-c` 不能同时使用。")
 
     if clean_args == "cancel":
-        return await message.edit(_handle_cancel(target_cids, is_global, is_remote))
+        return await message.edit(await _handle_cancel(target_cids, is_global, is_remote))
 
     try:
         result = _handle_set(target_cids, clean_args, is_global, is_remote)
@@ -904,8 +990,9 @@ async def auto_del_task(message: Message):
         return
 
     scheduler.ensure_worker(_get_client(message))
-
     try:
+        if scheduler.reset_pending or (not scheduler.ready.is_set() and sqlite.get(_RESET_KEY)):
+            return
         seconds, source = resolve_timer(message.chat.id)
         if seconds > 0:
             scheduler.add_job(DeleteJob(
