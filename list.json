@@ -12,10 +12,10 @@
     },
     {
       "name": "summarize_user",
-      "version": "2.0",
+      "version": "2.1",
       "section": "chat",
       "maintainer": "yusum",
-      "size": "53.46 kb",
+      "size": "55.09 kb",
       "supported": true,
       "des_short": "用户画像生成插件",
       "des": "读取指定用户的发言，通过 OpenAI 兼容 API 分析话题和表达特征，支持远程群组、分段分析、费用估算与取消，大型任务需确认，结果在当前对话显示。请在收藏夹设置密钥和 API 地址。发言会发送到配置的 API 服务，分析结果仅供参考。"

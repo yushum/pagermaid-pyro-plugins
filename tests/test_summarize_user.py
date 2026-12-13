@@ -219,6 +219,47 @@ class SummarizeUserTests(unittest.TestCase):
                 post.assert_awaited_once()
         asyncio.run(check())
 
+    def test_token_parameter_compatibility(self):
+        async def check():
+            for base, first, second in [
+                ('https://api.openai.com/v1', 'max_completion_tokens', 'max_tokens'),
+                ('https://example.invalid/v1', 'max_tokens', 'max_completion_tokens'),
+            ]:
+                request = httpx.Request('POST', base)
+                ok = httpx.Response(200, request=request, json={'choices': [{'message': {'content': 'ok'}}]})
+                rejected = httpx.Response(400, request=request, json={'error': {
+                    'code': 'unsupported_parameter', 'param': first, 'message': 'SOURCE_ONLY'}})
+                for replies in ([ok], [rejected, ok]):
+                    with patch.object(module._http_client, 'post', side_effect=replies) as post:
+                        result = await module._call_llm('text', 'prompt', 'dummy', base, 'model', output_tokens=768)
+                    self.assertEqual(result, module.Completion('ok'))
+                    self.assertEqual(post.await_count, len(replies))
+                    for call, key in zip(post.await_args_list, (first, second)):
+                        payload = call.kwargs['json']
+                        self.assertEqual(payload[key], 768)
+                        self.assertEqual(set(payload), {'messages', 'model', key})
+        asyncio.run(check())
+
+    def test_token_retry_is_bounded_and_errors_are_private(self):
+        async def check():
+            base = 'https://example.invalid'
+            def error(code, param, status=400):
+                return httpx.Response(status, request=httpx.Request('POST', base), json={'error': {
+                    'code': code, 'param': param, 'message': 'SOURCE_ONLY'}})
+            for replies, hint in [
+                ([error('unknown_parameter', 'max_tokens'),
+                  error('unsupported_parameter', 'max_completion_tokens')], '接口不支持'),
+                ([error('context_length_exceeded', 'max_tokens')], '上下文长度'),
+                ([error('unsupported_parameter', 'messages')], 'HTTP 400'),
+                ([error('unsupported_parameter', 'max_tokens', 500)], 'HTTP 500'),
+            ]:
+                with patch.object(module._http_client, 'post', side_effect=replies) as post:
+                    with self.assertRaisesRegex(module.AnalysisError, hint) as exc:
+                        await module._call_llm('text', 'prompt', 'dummy', base, 'model')
+                self.assertNotIn('SOURCE_ONLY', str(exc.exception))
+                self.assertEqual(post.await_count, len(replies))
+        asyncio.run(check())
+
     def test_endpoint_and_link_parsing(self):
         self.assertEqual(
             module._build_chat_completions_url("https://example.com/v1/"),

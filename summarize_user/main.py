@@ -924,6 +924,33 @@ def _extract_content(data: object) -> Optional[str]:
     return None
 
 
+def _api_error_code(response: httpx.Response, token_param: str) -> Optional[str]:
+    """只识别已知错误，绝不把网关返回的消息或参数名转发到聊天。"""
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    if code in ("invalid_api_key", "model_not_found", "insufficient_quota", "context_length_exceeded"):
+        return code
+    if (response.status_code == 400 and error.get("param") == token_param
+            and code in ("unsupported_parameter", "unknown_parameter")):
+        return "unsupported_token_param"
+    return None
+
+
+_API_ERROR_HINTS = {
+    "invalid_api_key": "请检查 API 密钥。",
+    "model_not_found": "请检查模型名称和访问权限。",
+    "insufficient_quota": "请检查 API 额度。",
+    "context_length_exceeded": "超出模型上下文长度，请缩短提示词或降低抓取数量。",
+    "unsupported_token_param": "接口不支持输出 token 限制参数，请检查模型和接口兼容性。",
+}
+
+
 async def _call_llm(
     text: str,
     system_prompt: str,
@@ -944,7 +971,6 @@ async def _call_llm(
     }
     payload = {
         "model": model,
-        "max_tokens": output_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": text},
@@ -953,16 +979,28 @@ async def _call_llm(
 
     endpoint = _build_chat_completions_url(base_url)
 
+    token_params = ("max_tokens", "max_completion_tokens")
+    if urlsplit(endpoint).hostname == "api.openai.com":
+        token_params = token_params[::-1]
+
     async with _api_semaphore:
-        try:
-            response = await _http_client.post(endpoint, json=payload, headers=headers)
-            response.raise_for_status()
-        except httpx.TimeoutException:
-            raise AnalysisError("API 请求超时，请检查网络连接或稍后重试。") from None
-        except httpx.HTTPStatusError as e:
-            raise AnalysisError(f"API 返回 HTTP {e.response.status_code}，请检查配置或稍后重试。") from None
-        except httpx.RequestError:
-            raise AnalysisError("API 请求失败，请检查网络连接和服务地址。") from None
+        for attempt, param in enumerate(token_params):
+            try:
+                response = await _http_client.post(
+                    endpoint, json={**payload, param: output_tokens}, headers=headers
+                )
+                response.raise_for_status()
+                break
+            except httpx.TimeoutException:
+                raise AnalysisError("API 请求超时，请检查网络连接或稍后重试。") from None
+            except httpx.HTTPStatusError as e:
+                code = _api_error_code(e.response, param)
+                if attempt == 0 and code == "unsupported_token_param":
+                    continue
+                hint = _API_ERROR_HINTS.get(code, "请检查配置或稍后重试。")
+                raise AnalysisError(f"API 返回 HTTP {e.response.status_code}，{hint}") from None
+            except httpx.RequestError:
+                raise AnalysisError("API 请求失败，请检查网络连接和服务地址。") from None
 
     try:
         data = response.json()
