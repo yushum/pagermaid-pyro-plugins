@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from copy import copy
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
@@ -26,11 +27,12 @@ from pagermaid.listener import listener
 
 log = logging.getLogger("linkcopy")
 HELP = (
-    "用法：,linkcopy <起始链接> [结束链接] [--single]\n"
+    "用法：,linkcopy <起始链接> [结束链接] [-s|--single]\n"
+    ",linkcopy <视频链接> -v（或 --video-only）只复制指定视频，不带配文或独立封面。\n"
     ",linkcopy <频道帖子链接> -c（或 --comments）同时复制原频道和关联讨论组身份发出的评论。\n"
     "两个链接批量复制同一聊天的消息或同一帖子的评论，最多 1000 个 ID。\n"
     "也可以回复一条含消息链接的消息发送 ,linkcopy。\n"
-    "默认保留相册；--single 逐条复制。批量任务用 ,linkcopy cancel 停止。"
+    "默认保留相册；-s / --single 逐条复制。批量任务用 ,linkcopy cancel 停止。"
 )
 _URL = re.compile(
     r"(?<![\w./])(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/"
@@ -94,6 +96,16 @@ class MessageLink:
     @property
     def range_id(self):
         return self.comment_id or self.message_id
+
+
+@dataclass(frozen=True, kw_only=True)
+class CopyRequest:
+    link: MessageLink
+    end: MessageLink | None
+    single: bool
+    comments: bool
+    video_only: bool
+    from_reply: bool
 
 
 @dataclass(kw_only=True)
@@ -217,21 +229,18 @@ def _reply_link(message):
     return links.pop()
 
 
-def _arguments(message):
-    links = []
-    single = comments = False
+def _request(message):
+    args = []
+    single = comments = video_only = False
     for arg in (message.arguments or "").split():
         if arg in ("-c", "--comments"):
             comments = True
-        elif arg == "--single":
+        elif arg in ("-s", "--single"):
             single = True
+        elif arg in ("-v", "--video-only"):
+            video_only = True
         else:
-            links.append(arg)
-    return links, single, comments
-
-
-def _request(message):
-    args, single, comments = _arguments(message)
+            args.append(arg)
     if len(args) == 3 and args[1] in ("-", "到"):
         args.pop(1)
     end = None
@@ -258,7 +267,12 @@ def _request(message):
         raise LinkCopyError(HELP)
     if comments and (end or link.comment_id):
         raise LinkCopyError("-c / --comments 只能用于单个频道帖子链接，不能用于评论链接或区间。")
-    return link, single or link.single or bool(end and end.single), end
+    if video_only and (end or comments):
+        raise LinkCopyError("-v / --video-only 只接受一个视频链接，不能与 -c 或区间一起使用。")
+    return CopyRequest(
+        link=link, end=end, comments=comments, video_only=video_only, from_reply=not args,
+        single=single or video_only or link.single or bool(end and end.single),
+    )
 
 
 async def _rpc(func, *args, **kwargs):
@@ -360,6 +374,18 @@ def _media(message):
         if media:
             return kind, media
     raise LinkCopyError("暂不支持这种消息类型（支持文字和常见媒体）。")
+
+
+def _video_only(source):
+    if not source.video:
+        raise LinkCopyError("链接指向的不是视频，请复制目标视频本身的消息链接。")
+    # 复用文件和下载重传共用同一份副本，不改动客户端缓存中的原消息。
+    message = copy(source)
+    message.caption = message.caption_entities = None
+    message.show_caption_above_media = message.has_media_spoiler = False
+    message.video = copy(source.video)
+    message.video.thumbs = message.video.video_cover = message.video.video_start_timestamp = None
+    return message
 
 
 def _caption(message):
@@ -548,9 +574,9 @@ def _preview_sources(source):
     return previews
 
 
-async def _download_previews(client, source, directory):
+async def _download_previews(client, previews, directory):
     paths = {}
-    for name, preview in _preview_sources(source).items():
+    for name, preview in previews.items():
         path = await _rpc(client.download_media, preview, file_name=str(directory / (name + ".jpg")))
         if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
             raise LinkCopyError("媒体封面下载失败。")
@@ -754,10 +780,14 @@ async def _copy_media(client, sources, destination, command):
         paths, previews = [], []
         for index, source in enumerate(sources):
             paths.append(await _download(client, source, Path(temporary), index, command))
+            preview_sources = _preview_sources(source)
+            if not preview_sources:
+                previews.append({})
+                continue
             preview_dir = Path(temporary) / "previews" / str(index)
             preview_dir.mkdir(parents=True)
             await _transfer_status(command, f"正在下载封面：{index + 1}/{len(sources)}")
-            previews.append(await _download_previews(client, source, preview_dir))
+            previews.append(await _download_previews(client, preview_sources, preview_dir))
         await _transfer_status(command, "下载完成，正在上传媒体…")
         if album:
             result = await _send_album(client, sources, destination, paths, previews, command)
@@ -1065,9 +1095,10 @@ async def _run(client, message):
             state.stop.set()
             await _status(message, "已请求停止批量复制；当前下载或发送结束后停止。")
         return
-    link, single, end = _request(message)
-    if end is not None:
-        await _run_batch(client, message, link, end, single)
+    request = _request(message)
+    link = request.link
+    if request.end is not None:
+        await _run_batch(client, message, link, request.end, request.single)
         return
     source = await _rpc(client.get_messages, link.chat, link.message_id)
     if not source or source.empty:
@@ -1081,12 +1112,13 @@ async def _run(client, message):
             raise LinkCopyError("评论不存在、已删除，或当前账号无法读取讨论组。")
     if source.service:
         raise LinkCopyError("服务消息（入群、置顶通知等）无法复制。")
-    links, _, comments = _arguments(message)
-    destination = _destination(message, not links)
-    if comments:
+    destination = _destination(message, request.from_reply)
+    if request.video_only:
+        source = _video_only(source)
+    if request.comments:
         if not source.chat or source.chat.type != ChatType.CHANNEL:
             raise LinkCopyError("-c / --comments 需要提供频道帖子链接。")
-        await _run_post(client, message, link, source, destination, single)
+        await _run_post(client, message, link, source, destination, request.single)
         return
     if source.text:
         await _rpc(
@@ -1099,7 +1131,7 @@ async def _run(client, message):
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
         return
-    sources = await _sources(client, source, single)
+    sources = await _sources(client, source, request.single)
     await _copy_media(client, sources, destination, message)
     await _delete_command(message)
 
@@ -1109,7 +1141,7 @@ async def _run(client, message):
     outgoing=True,
     ignore_edited=True,
     description="按消息链接或链接区间复制原文和媒体",
-    parameters="<起始链接> [结束链接] [--single] [-c|--comments] / cancel（或回复含链接的消息）",
+    parameters="<起始链接> [结束链接] [-s|--single] [-c|--comments] 或 <视频链接> [-v|--video-only] / cancel（或回复含链接的消息）",
 )
 async def linkcopy(client: Client, message: Message):
     # 来源读取使用当前账号，禁止 sudo 用户通过本命令读取账号的私有频道。

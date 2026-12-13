@@ -132,7 +132,7 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
         self.client.delete_messages.assert_awaited_once()
 
     async def test_reply_input_single_uses_first_album_member_for_discussion_only(self):
-        self.command.arguments = "-c --single"
+        self.command.arguments = "-c -s"
         self.command.reply_to_message = Message(id=5, text="https://t.me/example/42")
         self.command.reply_to_message_id = 5
         post = [self.photo(mid, album="post") for mid in (42, 41)]

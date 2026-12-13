@@ -145,10 +145,10 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.command.reply_to_message = reply
         self.command.arguments = ""
-        link, single, end = module._request(self.command)
-        self.assertEqual(link.message_id, 42)
-        self.assertTrue(single)
-        self.assertIsNone(end)
+        request = module._request(self.command)
+        self.assertEqual(request.link.message_id, 42)
+        self.assertTrue(request.single)
+        self.assertIsNone(request.end)
         reply.text = "https://t.me/example/43"
         with self.assertRaises(module.LinkCopyError):
             module._request(self.command)
@@ -286,11 +286,71 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         self.client.delete_messages.assert_awaited_once()
 
     async def test_single_flag_skips_album(self):
-        self.set_source(self.photo(album=1))
-        self.command.arguments += " --single"
+        self.set_source(self.photo(album=1, caption="保留配文"))
+        for flag in ("-s", "--single"):
+            with self.subTest(flag=flag):
+                self.command.arguments = f"https://t.me/example/42 {flag}"
+                await module.linkcopy(self.client, self.command)
+                self.client.get_media_group.assert_not_called()
+                self.client.send_photo.assert_awaited_once()
+                self.assertEqual(self.client.send_photo.call_args.kwargs["caption"], "保留配文")
+                self.client.send_photo.reset_mock()
+
+    async def test_video_only_strips_extras_on_reuse_and_reupload(self):
+        cover = self.photo().photo
+        source = Message(
+            id=42, chat=self.photo().chat, media_group_id=1,
+            video=Video(
+                file_id="video", file_unique_id="unique", width=640, height=480,
+                duration=12, codec="h264", thumbs=[cover], video_cover=cover,
+                video_start_timestamp=5, supports_streaming=True,
+            ),
+            caption="配文", show_caption_above_media=True,
+            caption_entities=[MessageEntity(type=MessageEntityType.BOLD, offset=0, length=2)],
+        )
+        self.set_source(source)
+        self.command.arguments += " -v"
         await module.linkcopy(self.client, self.command)
+        self.client.send_video.assert_awaited_once()
+        self.assertEqual(self.client.send_video.call_args.kwargs["video"], "video")
+        self.client.download_media.assert_not_called()
+
+        self.client.send_video.reset_mock()
+        self.reject_first_send("send_video")
+        self.client.download_media.side_effect = self.downloader
+        self.command.arguments = "--video-only"
+        self.command.reply_to_message = Message(id=3, text="https://t.me/example/42")
+        await module.linkcopy(self.client, self.command)
+        self.client.download_media.assert_awaited_once()
+        self.assertEqual(self.client.send_video.await_count, 2)
+        for call in self.client.send_video.await_args_list:
+            kwargs = call.kwargs
+            self.assertEqual(kwargs["caption"], "")
+            self.assertIsNone(kwargs["caption_entities"])
+            self.assertFalse(kwargs["show_caption_above_media"])
+            self.assertTrue(kwargs["supports_streaming"])
+            for key in ("thumb", "video_cover", "video_start_timestamp"):
+                self.assertNotIn(key, kwargs)
         self.client.get_media_group.assert_not_called()
-        self.client.send_photo.assert_awaited_once()
+        self.assertEqual(self.client.delete_messages.await_count, 2)
+        self.assertEqual(source.caption, "配文")
+        self.assertIs(source.video.video_cover, cover)
+
+    async def test_video_only_rejects_non_video_without_sending(self):
+        self.command.arguments += " -v"
+        for source in (self.photo(album=1), Message(id=42, text="文字")):
+            self.set_source(source)
+            await module.linkcopy(self.client, self.command)
+            self.assertIn("不是视频", self.client.edit_message_text.call_args.args[2])
+        self.client.get_media_group.assert_not_called()
+        self.client.send_photo.assert_not_called()
+        self.client.delete_messages.assert_not_called()
+
+    def test_video_only_rejects_comments_and_ranges(self):
+        for extra in ("-c", "https://t.me/example/43"):
+            self.command.arguments = f"-v https://t.me/example/42 {extra}"
+            with self.subTest(extra=extra), self.assertRaisesRegex(module.LinkCopyError, "--video-only"):
+                module._request(self.command)
 
     async def test_reply_input_is_kept_and_not_used_as_reply_target(self):
         self.set_source(self.photo())

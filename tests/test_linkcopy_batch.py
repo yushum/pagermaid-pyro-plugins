@@ -51,9 +51,9 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
                     "https://t.me/HGLW889/45916" + separator
                     + "https://t.me/hglw889/45994?single"
                 )
-                start, single, end = module._request(self.command)
-                self.assertEqual((start.message_id, end.message_id), (45916, 45994))
-                self.assertTrue(single)
+                request = module._request(self.command)
+                self.assertEqual((request.link.message_id, request.end.message_id), (45916, 45994))
+                self.assertTrue(request.single)
 
     def test_range_request_rejects_invalid_ranges(self):
         for args, reason in (
@@ -270,7 +270,7 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_flag_sends_album_members_individually(self):
         self.batch([self.photo(mid, album="group") for mid in range(42, 45)])
-        self.command.arguments += " --single"
+        self.command.arguments += " -s"
         await module.linkcopy(self.client, self.command)
         self.client.get_media_group.assert_not_called()
         self.client.send_media_group.assert_not_called()
