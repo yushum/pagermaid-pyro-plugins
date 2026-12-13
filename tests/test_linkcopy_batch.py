@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, call, patch
 
 import test_linkcopy
+from plugin_support import sqlite
 from pyrogram import errors, raw
 from pyrogram.enums import MessageEntityType, ParseMode
 from pyrogram.types import Message, MessageEntity, Video
@@ -33,10 +34,14 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
 
     def batch(self, sources, start=42, end=44):
         self.command.arguments = f"https://t.me/example/{start} https://t.me/example/{end}"
+        for source in sources:
+            if source.chat is None:
+                source.chat = self.origin
         by_id = {source.id: source for source in sources}
 
-        async def fetch(chat, ids):
-            self.assertEqual(chat.casefold(), "example")
+        async def fetch(chat, ids, replies):
+            self.assertEqual(chat, self.origin.id)
+            self.assertEqual(replies, 0)
             return [by_id[mid] for mid in reversed(ids) if mid in by_id]
 
         self.client.get_messages.side_effect = fetch
@@ -152,9 +157,10 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.send_message.side_effect = send_then_stop
         with (
-            patch.object(module, "_comment_thread", return_value=(None, 98)),
+            patch.object(module, "_comment_thread", return_value=(self.peer, 98)),
             patch.object(module, "_comment_page", return_value=[
-                Message(id=100, text="起始评论"), Message(id=103, text="结束评论"),
+                Message(id=100, chat=self.origin, text="起始评论", reply_to_message_id=98),
+                Message(id=103, chat=self.origin, text="结束评论", reply_to_message_id=98),
             ]),
         ):
             await module.linkcopy(self.client, self.command)
@@ -168,10 +174,10 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         self.command.arguments = (
             "https://t.me/example/42?comment=100 https://t.me/example/42?comment=101"
         )
-        sources = [self.photo(mid, album="group") for mid in range(99, 103)]
+        sources = [self.photo(mid, album="group", reply_to_message_id=98) for mid in range(99, 103)]
         self.client.get_media_group = AsyncMock(return_value=sources)
         with (
-            patch.object(module, "_comment_thread", return_value=(None, 98)),
+            patch.object(module, "_comment_thread", return_value=(self.peer, 98)),
             patch.object(module, "_comment_page", side_effect=[[sources[1]], [sources[2]]]),
             patch.object(module, "BATCH_FETCH_SIZE", 1),
         ):
@@ -198,7 +204,7 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
             [call.kwargs["video"] for call in self.client.send_video.call_args_list],
             [f"video-{mid}" for mid in range(45916, 45995)],
         )
-        self.client.get_messages.assert_awaited_once_with("example", list(range(45916, 45995)))
+        self.client.get_messages.assert_awaited_once_with(self.origin.id, list(range(45916, 45995)), replies=0)
         self.client.delete_messages.assert_awaited_once()
         self.assertIn("79/79", self.completed_summary)
         self.assertIn("已发送 79 条", self.completed_summary)
@@ -319,10 +325,10 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         self.batch([self.photo(mid) for mid in range(42, 45)])
         fetch = self.client.get_messages.side_effect
 
-        async def fail_second_page(chat, ids):
+        async def fail_second_page(chat, ids, replies):
             if ids[0] > 42:
                 raise OSError()
-            return await fetch(chat, ids)
+            return await fetch(chat, ids, replies)
 
         self.client.get_messages.side_effect = fail_second_page
         with patch.object(module, "BATCH_FETCH_SIZE", 1):
@@ -412,6 +418,78 @@ class LinkCopyBatchTests(unittest.IsolatedAsyncioTestCase):
         self.client.delete_messages.assert_awaited_once()
         self.assertIn("已处理 3/3", self.completed_summary)
 
+    async def test_cross_chat_batch_fails_before_sending(self):
+        other = self.photo(43)
+        other.chat = self.command.chat
+        self.batch([self.photo(42), other])
+        await module.linkcopy(self.client, self.command)
+        self.client.send_photo.assert_not_called()
+        self.assertIn("不一致", self.status())
+
+    async def test_cancel_interrupts_download_and_preserves_first_unsent_link(self):
+        self.batch([self.photo(42), self.photo(43)])
+        self.command.arguments += " -s"
+        started = asyncio.Event()
+        self.reject_first_send()
+
+        async def hang(message, file_name, progress):
+            Path(file_name).write_bytes(b"partial")
+            started.set()
+            await asyncio.Event().wait()
+
+        self.client.download_media.side_effect = hang
+        task = asyncio.create_task(module.linkcopy(self.client, self.command))
+        await asyncio.wait_for(started.wait(), 2)
+        cancel = Message(id=8, chat=self.command.chat, outgoing=True, client=self.client)
+        cancel.arguments = "cancel"
+        await module.linkcopy(self.client, cancel)
+        await asyncio.wait_for(task, 2)
+        self.assertIn("https://t.me/example/42?single", self.status())
+        self.client.send_photo.assert_awaited_once()
+        self.assertFalse(Path(self.client.download_media.call_args.kwargs["file_name"]).exists())
+        self.assertFalse(module._downloads)
+        self.assertFalse(module._batches)
+
+    async def test_checkpoint_pins_source_and_topic_and_does_not_auto_resend(self):
+        self.batch([self.photo(mid) for mid in range(42, 45)])
+        self.command.message_thread_id = 6
+        self.command.arguments += " --checkpoint -s"
+        key = module._checkpoint_key(self.command)
+        self.addCleanup(sqlite.pop, key, None)
+        self.client.send_photo.side_effect = [Message(id=100), TimeoutError()]
+        await module.linkcopy(self.client, self.command)
+        saved = sqlite[key]
+        self.assertIn("t.me/c/1234567890/43?single", saved)
+        self.command.arguments = "resume"
+        self.command.message_thread_id = 7
+        await module.linkcopy(self.client, self.command)
+        self.assertIn("没有保存", self.status())
+        self.command.message_thread_id = 6
+        await module.linkcopy(self.client, self.command)
+        self.assertIn(",linkcopy " + saved, self.status())
+        self.assertEqual(self.client.send_photo.await_count, 2)
+        self.client.send_photo.side_effect = [Message(id=102), Message(id=103)]
+        self.command.arguments = saved
+        await module.linkcopy(self.client, self.command)
+        self.assertNotIn(key, sqlite)
+        self.assertEqual(self.client.send_photo.await_count, 4)
+
+    async def test_checkpoint_is_optional_and_can_be_cleared(self):
+        self.batch([self.photo(42)])
+        self.client.send_photo.side_effect = TimeoutError()
+        key = module._checkpoint_key(self.command)
+        self.addCleanup(sqlite.pop, key, None)
+        await module.linkcopy(self.client, self.command)
+        self.assertNotIn(key, sqlite)
+        self.command.arguments += " --checkpoint"
+        await module.linkcopy(self.client, self.command)
+        self.assertIn(key, sqlite)
+        self.command.arguments = "resume clear"
+        await module.linkcopy(self.client, self.command)
+        self.assertNotIn(key, sqlite)
+
     def test_private_resume_link(self):
         link = module.parse_link("https://t.me/c/1234567890/42")
         self.assertEqual(module._resume_link(link, 43), "https://t.me/c/1234567890/43")
+        self.assertEqual(module._resume_link(link, 43, True), "https://t.me/c/1234567890/43?single")
+        self.assertTrue(module.parse_link(module._resume_link(module.parse_link("t.me/example/1?single"), 2)).single)

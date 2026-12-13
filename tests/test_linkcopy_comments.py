@@ -28,6 +28,11 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
 
     def pages(self, *pages):
         peer = raw.types.InputPeerChannel(channel_id=3905000521, access_hash=1)
+        for page in pages:
+            for item in page:
+                item.chat = Chat(id=-1003905000521, type=ChatType.SUPERGROUP)
+                if not item.reply_to_message_id:
+                    item.reply_to_message_id = 100
         thread = self.enterContext(patch.object(module, "_comment_thread", return_value=(peer, 100)))
         self.enterContext(patch.object(module, "_comment_page", side_effect=[*pages, []]))
         return thread
@@ -146,6 +151,13 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all("reply_to_message_id" not in item for item in sends))
         self.client.send_media_group.assert_not_called()
 
+    async def test_comment_limit_stops_before_any_send(self):
+        self.pages([Message(id=103, text="评论"), Message(id=102, text="评论")])
+        with patch.object(module, "COMMENT_SCAN_LIMIT", 1):
+            await module.linkcopy(self.client, self.command)
+        self.client.send_message.assert_not_called()
+        self.assertIn("扫描超过", self.client.edit_message_text.call_args.args[2])
+
     async def test_no_matching_comments_copies_only_post(self):
         self.pages([
             Message(id=102, text="自动转发", sender_chat=self.channel, automatic_forward=True),
@@ -188,8 +200,8 @@ class LinkCopyCommentTests(unittest.IsolatedAsyncioTestCase):
                 self.command.arguments = f"{args} {flag}"
                 with self.assertRaisesRegex(module.LinkCopyError, "单个频道帖子"):
                     module._request(self.command)
-        self.command.arguments = "t.me/example/42 --comments"
-        self.post.chat = self.command.chat
+        self.command.arguments = f"t.me/example/{self.post.id} --comments"
+        self.post.chat = Chat(id=self.origin.id, type=ChatType.SUPERGROUP)
         await module.linkcopy(self.client, self.command)
         self.client.send_message.assert_not_called()
         self.assertIn("频道帖子", self.client.edit_message_text.call_args.args[2])

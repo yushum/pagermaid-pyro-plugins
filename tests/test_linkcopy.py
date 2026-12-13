@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from plugin_support import load_plugin
-from pyrogram import Client, errors, types
+from pyrogram import Client, errors, raw, types
 from pyrogram.enums import ChatType, MessageEntityType, ParseMode, StickerType
 from pyrogram.types import (
     Chat,
@@ -25,6 +25,9 @@ module = load_plugin("linkcopy")
 class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.client = SimpleNamespace()
+        self.origin = Chat(id=-1001234567890, type=ChatType.CHANNEL)
+        self.peer = raw.types.InputPeerChannel(channel_id=1234567890, access_hash=1)
+        self.client.resolve_peer = AsyncMock(return_value=self.peer)
         # 使用真实客户端方法签名校验参数，避免 mock 掩盖 API 不兼容。
         for name in (
             "get_messages",
@@ -79,6 +82,8 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def set_source(self, source):
+        if source.chat is None:
+            source.chat = self.origin
         self.client.get_messages.side_effect = None
         self.client.get_messages.return_value = source
 
@@ -363,18 +368,46 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_comment_link_resolves_discussion(self):
         self.command.arguments += "?comment=123"
-        self.client.get_messages.side_effect = [
-            Message(id=42),
-            Message(id=123, text="评论内容"),
-        ]
-        self.client.get_discussion_message.side_effect = None
-        self.client.get_discussion_message.return_value = Message(
-            id=9,
-            chat=Chat(id=-1001111111111, type=ChatType.SUPERGROUP),
-        )
+        group = Chat(id=-1001111111111, type=ChatType.SUPERGROUP)
+        peer = raw.types.InputPeerChannel(channel_id=1111111111, access_hash=1)
+        for parent, top, valid in ((9, None, True), (31, 9, True), (9, 10, False), (None, None, False)):
+            with self.subTest(parent=parent, top=top):
+                self.client.get_messages.side_effect = [
+                    Message(id=42, chat=self.origin),
+                    Message(id=123, chat=group, text="评论内容", reply_to_message_id=parent,
+                            reply_to_top_message_id=top),
+                ]
+                with patch.object(module, "_comment_thread", return_value=(peer, 9)):
+                    await module.linkcopy(self.client, self.command)
+                self.client.get_messages.assert_awaited_with(group.id, 123, replies=0)
+                result = self.client.edit_message_text.call_args.args[2]
+                if valid:
+                    self.assertEqual(result, "评论内容")
+                else:
+                    self.assertIn("不属于", result)
+
+    async def test_non_channel_peer_and_unrelated_sources_are_rejected(self):
+        for peer in (raw.types.InputPeerUser(user_id=2, access_hash=1), raw.types.InputPeerChat(chat_id=9)):
+            self.client.resolve_peer.return_value = peer
+            await module.linkcopy(self.client, self.command)
+            self.client.get_messages.assert_not_called()
+        self.client.resolve_peer.return_value = self.peer
+        for source in (Message(id=42, text="wrong", chat=self.command.chat),
+                       Message(id=41, text="wrong", chat=self.origin)):
+            self.set_source(source)
+            await module.linkcopy(self.client, self.command)
+            self.assertIn("不一致", self.client.edit_message_text.call_args.args[2])
+        self.client.send_message.assert_not_called()
+
+    async def test_album_member_from_different_chat_is_rejected(self):
+        source = self.photo(42, album="a")
+        other = self.photo(43, album="a")
+        other.chat = self.command.chat
+        self.set_source(source)
+        self.client.get_media_group = AsyncMock(return_value=[source, other])
         await module.linkcopy(self.client, self.command)
-        self.assertEqual(self.client.get_messages.call_args.args, (-1001111111111, 123))
-        self.assertEqual(self.client.edit_message_text.call_args.args[2], "评论内容")
+        self.client.send_media_group.assert_not_called()
+        self.assertIn("不一致", self.client.edit_message_text.call_args.args[2])
 
     async def test_failed_download_keeps_command_and_sends_nothing(self):
         self.set_source(self.photo(protected=True))
@@ -442,7 +475,7 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
             self.photo(41, protected=True, album=1),
             self.photo(42, protected=True, album=1),
         ]
-        self.set_source(sources[0])
+        self.set_source(sources[1])
         self.client.get_media_group.side_effect = None
         self.client.get_media_group.return_value = sources
         self.reject_first_send("send_media_group")
@@ -486,6 +519,13 @@ class LinkCopyTests(unittest.IsolatedAsyncioTestCase):
         self.command.from_user = User(id=2, first_name="sudo", is_self=False)
         await module.linkcopy(self.client, self.command)
         self.client.get_messages.assert_not_called()
+
+    async def test_unconfirmed_deletion_warns_without_resending(self):
+        self.set_source(self.photo())
+        self.client.delete_messages = AsyncMock(return_value=0)
+        await module.linkcopy(self.client, self.command)
+        self.client.send_photo.assert_awaited_once()
+        self.assertIn("手动删除", self.client.edit_message_text.call_args.args[2])
 
     async def test_delete_failure_does_not_resend_content(self):
         self.set_source(self.photo())

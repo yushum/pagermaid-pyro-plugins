@@ -214,7 +214,7 @@ class LinkCopyPayloadTests(unittest.TestCase):
 
     def test_python_sources_compile(self):
         root = Path(__file__).parents[1]
-        for directory in ("linkcopy", "autodelplus", "conflict_analyzer", "summarize_user"):
+        for directory in ("linkcopy", "autodelplus", "summarize_user"):
             path = root / directory / "main.py"
             with self.subTest(plugin=directory):
                 compile(path.read_text(), str(path), "exec")

@@ -1,6 +1,7 @@
 import asyncio
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from pyrogram import ContinuePropagation
@@ -27,6 +28,67 @@ class AutoDeleteTests(unittest.TestCase):
         job = module.DeleteJob(1, -1001234567890, mid, source)
         self.scheduler.add_job(job)
         return job
+
+    def test_remote_zero_cannot_change_global_rule(self):
+        module._set_timer(0, 60)
+        for args in ("30 s -c 0", "cancel -c -01,00", "-c -0 exclude", "5 m -c +0"):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                module._extract_chat_target(args)
+        self.assertEqual(module.resolve_timer(-123), (60, "global"))
+        self.assertEqual(module._extract_chat_target("5 m -c -123,-123,456"), ("5 m", [-123, 456]))
+
+    def test_network_failure_requeues_without_fanout(self):
+        jobs = [self.add_job(mid) for mid in range(1, 101)]
+        client = SimpleNamespace(delete_messages=AsyncMock(side_effect=TimeoutError()))
+        asyncio.run(self.scheduler._dispatch(client, self.scheduler._pop_expired(1)))
+        client.delete_messages.assert_awaited_once()
+        self.assertEqual(len(self.scheduler.job_heap), len(jobs))
+        self.assertTrue(all(job.retry_count == 1 and job.due_at > time.time() for job in jobs))
+
+    def test_db_error_keeps_later_batches_and_does_not_repeat_completed_rpc(self):
+        for mid in range(1, 102):
+            self.add_job(mid)
+        client = SimpleNamespace(delete_messages=AsyncMock(return_value=100))
+        with patch.object(self.scheduler, "_db_del", side_effect=OSError("locked")):
+            with self.assertRaises(OSError):
+                asyncio.run(self.scheduler._dispatch(client, self.scheduler._pop_expired(1)))
+        self.assertEqual(len(self.scheduler.job_heap), 101)
+        asyncio.run(self.scheduler._dispatch(client, self.scheduler._pop_expired(1)))
+        sent = [mid for call in client.delete_messages.await_args_list for mid in call.args[1]]
+        self.assertCountEqual(sent, range(1, 102))
+        self.assertFalse(self.scheduler.live)
+        self.assertFalse(list(sqlite.keys()))
+
+    def test_batched_restore_yields_and_does_not_duplicate_new_jobs(self):
+        for mid in range(1, 6):
+            self.add_job(mid)
+        restored = module.AutoDeleteScheduler()
+
+        async def check():
+            task = asyncio.create_task(restored.init())
+            await asyncio.sleep(0)
+            self.assertFalse(restored.ready.is_set())
+            self.assertEqual(len(restored.live), 2)
+            job = module.DeleteJob(99, -1001234567890, 5, "global")
+            restored.add_job(job)
+            await task
+            self.assertTrue(restored.ready.is_set())
+            self.assertIs(restored.live[job.key], job)
+            self.assertEqual(len(restored.job_heap), 5)
+
+        with patch.object(module, "_RESTORE_BATCH_SIZE", 2):
+            asyncio.run(check())
+
+    def test_bulk_cancel_compacts_only_queued_jobs(self):
+        inflight = self.add_job(1)
+        self.scheduler._pop_expired(1)
+        for mid in range(2, 150):
+            self.add_job(mid, "global")
+        self.scheduler.remove_jobs(source="global")
+        self.assertFalse(self.scheduler.job_heap)
+        self.assertIs(self.scheduler.live[inflight.key], inflight)
+        self.scheduler._retry_job(inflight, 5)
+        self.assertEqual(len(self.scheduler.job_heap), 1)
 
     def test_expired_jobs_remain_cancellable(self):
         jobs = [self.add_job(mid) for mid in range(1, 202)]

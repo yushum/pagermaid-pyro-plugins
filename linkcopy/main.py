@@ -24,6 +24,7 @@ from pyrogram.types import (
 
 from pagermaid.enums import Client, Message
 from pagermaid.listener import listener
+from pagermaid.services import sqlite
 
 log = logging.getLogger("linkcopy")
 HELP = (
@@ -32,7 +33,8 @@ HELP = (
     ",linkcopy <频道帖子链接> -c（或 --comments）同时复制原频道和关联讨论组身份发出的评论。\n"
     "两个链接批量复制同一聊天的消息或同一帖子的评论，最多 1000 个 ID。\n"
     "也可以回复一条含消息链接的消息发送 ,linkcopy。\n"
-    "默认保留相册；-s / --single 逐条复制。批量任务用 ,linkcopy cancel 停止。"
+    "默认保留相册；-s / --single 逐条复制。用 ,linkcopy cancel 停止批量任务或下载。\n"
+    "区间加 --checkpoint 保存进度，,linkcopy resume 查看续传命令，resume clear 清除。"
 )
 _URL = re.compile(
     r"(?<![\w./])(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/"
@@ -70,6 +72,8 @@ _ALBUM_TYPES = {
 }
 _active = set()
 _batches = {}
+_downloads = {}
+COMMENT_SCAN_LIMIT = 5000
 BATCH_LIMIT = 1000
 BATCH_FETCH_SIZE = 100
 BATCH_DELAY = 1
@@ -106,6 +110,7 @@ class CopyRequest:
     comments: bool
     video_only: bool
     from_reply: bool
+    checkpoint: bool = False
 
 
 @dataclass(kw_only=True)
@@ -115,6 +120,7 @@ class CopyProgress:
     skipped: int = 0
     last_status: float = 0
     command_id: int | None = None
+    download_task: asyncio.Task | None = None
 
 
 @dataclass
@@ -231,7 +237,7 @@ def _reply_link(message):
 
 def _request(message):
     args = []
-    single = comments = video_only = False
+    single = comments = video_only = checkpoint = False
     for arg in (message.arguments or "").split():
         if arg in ("-c", "--comments"):
             comments = True
@@ -239,6 +245,8 @@ def _request(message):
             single = True
         elif arg in ("-v", "--video-only"):
             video_only = True
+        elif arg == "--checkpoint":
+            checkpoint = True
         else:
             args.append(arg)
     if len(args) == 3 and args[1] in ("-", "到"):
@@ -265,12 +273,15 @@ def _request(message):
         link = _reply_link(message.reply_to_message)
     else:
         raise LinkCopyError(HELP)
+    if checkpoint and not end:
+        raise LinkCopyError("--checkpoint 只适用于起止链接区间。")
     if comments and (end or link.comment_id):
         raise LinkCopyError("-c / --comments 只能用于单个频道帖子链接，不能用于评论链接或区间。")
     if video_only and (end or comments):
         raise LinkCopyError("-v / --video-only 只接受一个视频链接，不能与 -c 或区间一起使用。")
     return CopyRequest(
         link=link, end=end, comments=comments, video_only=video_only, from_reply=not args,
+        checkpoint=checkpoint,
         single=single or video_only or link.single or bool(end and end.single),
     )
 
@@ -352,7 +363,9 @@ class TransferProgress:
 
 async def _delete_command(message):
     try:
-        await _rpc(message.delete)
+        deleted = await _rpc(message.delete)
+        if not deleted:
+            raise LinkCopyError("删除未得到确认")
     except Exception as exc:  # noqa: BLE001 — 内容已发送，清理异常不改变发送结果。
         log.warning("linkcopy content sent; command deletion failed: %s", type(exc).__name__)
         await _transfer_status(message, "复制完成，进度消息删除失败，请手动删除。", force=True)
@@ -760,6 +773,21 @@ async def _send_album(client, sources, destination, paths=None, previews=None, c
     )
 
 
+async def _download_bundle(client, sources, directory, command):
+    paths, previews = [], []
+    for index, source in enumerate(sources):
+        paths.append(await _download(client, source, directory, index, command))
+        preview_sources = _preview_sources(source)
+        if not preview_sources:
+            previews.append({})
+            continue
+        preview_dir = directory / "previews" / str(index)
+        preview_dir.mkdir(parents=True)
+        await _transfer_status(command, f"正在下载封面：{index + 1}/{len(sources)}")
+        previews.append(await _download_previews(client, preview_sources, preview_dir))
+    return paths, previews
+
+
 async def _copy_media(client, sources, destination, command):
     album = len(sources) > 1
     # 内容保护标记不直接决定下载；先尝试复用，只有明确被拒绝才重传。
@@ -773,22 +801,33 @@ async def _copy_media(client, sources, destination, command):
         return
     except _REUPLOAD_ERRORS:
         pass
-    await _transfer_status(command, "正在下载媒体，下载完成后重新上传…")
+    key = (command.chat.id, command.id)
+    state = _batches.get(command.chat.id)
+    if state is None or state.command_id != command.id:
+        state = CopyProgress(command_id=command.id)
+    _batch_checkpoint(state)
+    await _transfer_status(command, "正在下载媒体，使用 ,linkcopy cancel 停止…")
+    _batch_checkpoint(state)
     temporary_root = Path(".work/linkcopy")
     temporary_root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="transfer-", dir=temporary_root) as temporary:
-        paths, previews = [], []
-        for index, source in enumerate(sources):
-            paths.append(await _download(client, source, Path(temporary), index, command))
-            preview_sources = _preview_sources(source)
-            if not preview_sources:
-                previews.append({})
-                continue
-            preview_dir = Path(temporary) / "previews" / str(index)
-            preview_dir.mkdir(parents=True)
-            await _transfer_status(command, f"正在下载封面：{index + 1}/{len(sources)}")
-            previews.append(await _download_previews(client, preview_sources, preview_dir))
+        # 只取消下载子任务；上传/发送结果未知时绝不强制打断或盲目重发。
+        _downloads[key] = state
+        state.download_task = asyncio.create_task(
+            _download_bundle(client, sources, Path(temporary), command)
+        )
+        try:
+            paths, previews = await state.download_task
+        except asyncio.CancelledError:
+            if state.stop.is_set():
+                raise BatchStopped() from None
+            raise
+        finally:
+            state.download_task = None
+            _downloads.pop(key, None)
+        _batch_checkpoint(state)
         await _transfer_status(command, "下载完成，正在上传媒体…")
+        _batch_checkpoint(state)
         if album:
             result = await _send_album(client, sources, destination, paths, previews, command)
         else:
@@ -833,12 +872,39 @@ def _error_text(exc):
     return f"处理失败（{name}），请检查目标聊天是否已收到内容后再重试。"
 
 
-async def _sources(client, source, single):
+async def _source_peer(client, chat):
+    # 非频道 peer 的 messages.GetMessages 不带聊天范围，不能用来读取消息链接。
+    peer = await _rpc(client.resolve_peer, chat)
+    if not isinstance(peer, raw.types.InputPeerChannel):
+        raise LinkCopyError("来源必须是频道或超级群组的消息链接。")
+    if isinstance(chat, int) and utils.get_peer_id(peer) != chat:
+        raise LinkCopyError("来源聊天与链接不一致，已停止复制。")
+    return peer
+
+
+def _check_source(item, chat_id, message_id=None):
+    if (not item.chat or item.chat.id != chat_id
+            or item.chat.type not in (ChatType.CHANNEL, ChatType.SUPERGROUP)
+            or (message_id is not None and item.id != message_id)):
+        raise LinkCopyError("消息与来源聊天或消息 ID 不一致，已停止复制。")
+
+
+def _belongs_to_thread(item, root_id):
+    # 直接评论只有 reply_to_message_id，楼中楼通过 top id 归属到根帖。
+    parent = item.reply_to_top_message_id or item.reply_to_message_id
+    return item.id > root_id and not item.automatic_forward and parent == root_id
+
+
+async def _sources(client, source, single, root_id=None):
     _media(source)
     if not source.media_group_id or single:
         return [source]
     sources = await _rpc(client.get_media_group, source.chat.id, source.id)
     sources = sorted(sources, key=lambda item: item.id)
+    for item in sources:
+        _check_source(item, source.chat.id)
+        if root_id is not None and not _belongs_to_thread(item, root_id):
+            raise LinkCopyError("相册包含不属于该帖的评论，已停止复制。")
     if (
         not 2 <= len(sources) <= 10
         or len({item.id for item in sources}) != len(sources)
@@ -857,14 +923,36 @@ def _resume_link(link, message_id, single=False):
         base = f"https://t.me/c/{-link.chat - 1000000000000}"
     else:
         base = f"https://t.me/{link.chat}"
+    single = single or link.single
     if link.comment_id:
         suffix = "&single" if single else ""
         return f"{base}/{link.message_id}?comment={message_id}{suffix}"
-    return f"{base}/{message_id}"
+    suffix = "?single" if single else ""
+    return f"{base}/{message_id}{suffix}"
 
 
-async def _comment_thread(client, link):
-    peer = await _rpc(client.resolve_peer, link.chat)
+def _checkpoint_key(message):
+    return f"linkcopy.resume.{message.chat.id}.{message.message_thread_id or 0}"
+
+
+def _save_checkpoint(key, state, chat_id, single):
+    if key is None:
+        return
+    next_id = state.next_id
+    if next_id is None:
+        sqlite.pop(key, None)
+        return
+    # 只保存固定到数字聊天 ID 的区间和模式，不保存正文、文件或原始命令。
+    start = MessageLink(chat_id, state.start.message_id, single, state.start.comment_id)
+    sqlite[key] = (
+        f"{_resume_link(start, next_id, single)} "
+        f"{_resume_link(start, state.end.range_id)} --checkpoint"
+    )
+
+
+async def _comment_thread(client, link, peer=None):
+    if peer is None:
+        peer = await _source_peer(client, link.chat)
     result = await _rpc(
         client.invoke,
         raw.functions.messages.GetDiscussionMessage(peer=peer, msg_id=link.message_id),
@@ -874,7 +962,7 @@ async def _comment_thread(client, link):
     root = result.messages[-1] if result.messages else None
     if not isinstance(root, raw.types.Message) or not isinstance(root.peer_id, raw.types.PeerChannel):
         raise LinkCopyError("无法读取该帖子的评论区。")
-    discussion_peer = await _rpc(client.resolve_peer, utils.get_peer_id(root.peer_id))
+    discussion_peer = await _source_peer(client, utils.get_peer_id(root.peer_id))
     return discussion_peer, root.id
 
 
@@ -933,23 +1021,35 @@ async def _send_text(client, source, destination):
         raise LinkCopyError("Telegram 没有返回发送结果，请先检查目标聊天。")
 
 
-async def _run_batch(client, message, start, end, single):
+async def _run_batch(client, message, start, end, single, checkpoint=False):
     chat_id = message.chat.id
     state = BatchState(start, end, command_id=message.id)
     destination = _destination(message, False)
+    checkpoint_key = _checkpoint_key(message) if checkpoint else None
     _register_batch(chat_id, state)
     try:
         await _transfer_status(message, "正在读取来源消息…")
         _batch_checkpoint(state)
-        thread = await _comment_thread(client, start) if start.comment_id else None
+        peer = await _source_peer(client, start.chat)
+        source_id = utils.get_peer_id(peer)
+        thread = await _comment_thread(client, start, peer) if start.comment_id else None
+        expected_id = utils.get_peer_id(thread[0]) if thread else source_id
+        _save_checkpoint(checkpoint_key, state, source_id, single)
         for first in range(start.range_id, end.range_id + 1, BATCH_FETCH_SIZE):
             _batch_checkpoint(state)
             ids = list(range(first, min(first + BATCH_FETCH_SIZE, end.range_id + 1)))
             if thread is None:
-                messages = await _rpc(client.get_messages, start.chat, ids)
+                messages = await _rpc(client.get_messages, source_id, ids, replies=0)
             else:
                 messages = await _comment_page(client, thread, ids)
-            sources_by_id = {item.id: item for item in messages if item and not item.empty}
+            sources_by_id = {}
+            for item in messages:
+                if not item or item.empty or item.id not in ids:
+                    continue
+                _check_source(item, expected_id)
+                if thread and not _belongs_to_thread(item, thread[1]):
+                    continue
+                sources_by_id[item.id] = item
             for mid in ids:
                 if mid in state.handled:
                     continue
@@ -965,7 +1065,7 @@ async def _run_batch(client, message, start, end, single):
                         await _send_text(client, source, destination)
                         copied = {mid}
                     else:
-                        sources = await _sources(client, source, single)
+                        sources = await _sources(client, source, single, thread[1] if thread else None)
                         # 区间边界裁剪相册；已发成员不重复发送，跨读取批次也保持去重。
                         sources = [
                             item for item in sources
@@ -977,10 +1077,13 @@ async def _run_batch(client, message, start, end, single):
                         copied = {item.id for item in sources}
                     state.sent += len(copied)
                     state.handled.update(copied)
+                    _save_checkpoint(checkpoint_key, state, source_id, single)
                     if state.next_id is not None:
                         await _batch_pause(state)
                 if state.next_id is not None:
                     await _transfer_status(message, "正在复制消息…")
+            # 整页缺失或最后几条均跳过时，也推进/清除断点。
+            _save_checkpoint(checkpoint_key, state, source_id, single)
         await _delete_command(message)
     except BatchStopped:
         text = "批量复制已停止。\n" + state.summary()
@@ -999,22 +1102,26 @@ async def _run_batch(client, message, start, end, single):
         _batches.pop(chat_id, None)
 
 
-async def _channel_comments(client, link, channel_id, state, message):
+async def _channel_comments(client, link, peer, state, message):
     try:
-        thread = await _comment_thread(client, link)
+        thread = await _comment_thread(client, link, peer)
     except (errors.MsgIdInvalid, errors.MessageIdInvalid):
         # 原帖已成功读取；没有关联讨论消息的帖子仍可单独复制。
         return []
     discussion_peer, root_id = thread
     # 匿名管理员以讨论组身份发言，只接受当前帖子实际关联的讨论组。
-    allowed_senders = {channel_id, utils.get_peer_id(discussion_peer)}
+    discussion_id = utils.get_peer_id(discussion_peer)
+    allowed_senders = {utils.get_peer_id(peer), discussion_id}
     comments = {}
-    offset = 0
+    scanned = offset = 0
     while True:
         _batch_checkpoint(state)
         page = await _comment_page(client, thread, offset_id=offset)
         if not page:
             break
+        scanned += len(page)
+        if scanned > COMMENT_SCAN_LIMIT:
+            raise LinkCopyError(f"评论扫描超过 {COMMENT_SCAN_LIMIT} 条，未发送内容。请改用评论区间。")
         oldest = min(item.id for item in page)
         if offset and oldest >= offset:
             raise LinkCopyError("评论分页未能继续，未发送不完整的评论区。")
@@ -1024,7 +1131,9 @@ async def _channel_comments(client, link, channel_id, state, message):
                 or not item.sender_chat or item.sender_chat.id not in allowed_senders
             ):
                 continue
-            comments[item.id] = item
+            _check_source(item, discussion_id)
+            if _belongs_to_thread(item, root_id):
+                comments[item.id] = item
         state.matched = len(comments)
         await _transfer_status(message, "正在读取帖子评论…")
         if oldest <= root_id:
@@ -1047,7 +1156,7 @@ def _comment_groups(comments, single):
         yield group
 
 
-async def _run_post(client, message, link, source, destination, single):
+async def _run_post(client, message, peer, source, destination, single):
     state = PostState(command_id=message.id)
     _register_batch(message.chat.id, state)
     try:
@@ -1055,9 +1164,9 @@ async def _run_post(client, message, link, source, destination, single):
         _batch_checkpoint(state)
         # 即使只发送选中的相册成员，也需用相册首条定位讨论串。
         album = [source] if source.text else await _sources(client, source, single=False)
-        anchor = MessageLink(link.chat, album[0].id)
+        anchor = MessageLink(source.chat.id, album[0].id)
         _batch_checkpoint(state)
-        comments = await _channel_comments(client, anchor, source.chat.id, state, message)
+        comments = await _channel_comments(client, anchor, peer, state, message)
         post = [source] if single else album
         for group in chain([post], _comment_groups(comments, single)):
             _batch_checkpoint(state)
@@ -1087,29 +1196,54 @@ async def _run_post(client, message, link, source, destination, single):
 
 
 async def _run(client, message):
-    if (message.arguments or "").strip() == "cancel":
-        state = _batches.get(message.chat.id)
+    args = (message.arguments or "").strip()
+    if args in ("resume", "resume clear"):
+        key = _checkpoint_key(message)
+        if args == "resume clear":
+            if message.chat.id in _batches:
+                return await _status(message, "请先停止当前批量任务再清除断点。")
+            sqlite.pop(key, None)
+            return await _status(message, "已清除当前对话或话题的复制断点。")
+        saved = sqlite.get(key)
+        if not saved:
+            return await _status(message, "当前对话或话题没有保存的断点。")
+        return await _status(message, "请先检查上次发送是否已送达，确认后使用：\n,linkcopy " + saved)
+    if args == "cancel":
+        state = _downloads.get((message.chat.id, message.reply_to_message_id))
         if state is None:
-            await _status(message, "当前聊天没有正在运行的批量复制任务。")
-        else:
-            state.stop.set()
-            await _status(message, "已请求停止批量复制；当前下载或发送结束后停止。")
-        return
+            state = _batches.get(message.chat.id)
+        if state is None:
+            downloads = [s for (chat, _), s in _downloads.items() if chat == message.chat.id]
+            if len(downloads) > 1:
+                return await _status(message, "有多个下载，请回复对应进度消息发送 ,linkcopy cancel。")
+            if not downloads:
+                return await _status(message, "当前聊天没有正在运行的批量复制任务或下载。")
+            state = downloads[0]
+        state.stop.set()
+        if state.download_task and not state.download_task.done():
+            state.download_task.cancel()
+        return await _status(message, "已请求停止；下载将中断，已开始的发送会等待完成。")
     request = _request(message)
     link = request.link
     if request.end is not None:
-        await _run_batch(client, message, link, request.end, request.single)
+        await _run_batch(client, message, link, request.end, request.single, request.checkpoint)
         return
-    source = await _rpc(client.get_messages, link.chat, link.message_id)
+    peer = await _source_peer(client, link.chat)
+    source_id = utils.get_peer_id(peer)
+    source = await _rpc(client.get_messages, source_id, link.message_id, replies=0)
     if not source or source.empty:
         raise LinkCopyError("消息不存在、已删除，或当前账号无法读取。")
+    _check_source(source, source_id, link.message_id)
+    root_id = None
     if link.comment_id:
-        discussion = await _rpc(
-            client.get_discussion_message, link.chat, link.message_id
-        )
-        source = await _rpc(client.get_messages, discussion.chat.id, link.comment_id)
+        discussion, root_id = await _comment_thread(client, link, peer)
+        discussion_id = utils.get_peer_id(discussion)
+        source = await _rpc(client.get_messages, discussion_id, link.comment_id, replies=0)
         if not source or source.empty:
             raise LinkCopyError("评论不存在、已删除，或当前账号无法读取讨论组。")
+        _check_source(source, discussion_id, link.comment_id)
+        if not _belongs_to_thread(source, root_id):
+            raise LinkCopyError("该评论不属于链接指定的帖子。")
     if source.service:
         raise LinkCopyError("服务消息（入群、置顶通知等）无法复制。")
     destination = _destination(message, request.from_reply)
@@ -1118,7 +1252,7 @@ async def _run(client, message):
     if request.comments:
         if not source.chat or source.chat.type != ChatType.CHANNEL:
             raise LinkCopyError("-c / --comments 需要提供频道帖子链接。")
-        await _run_post(client, message, link, source, destination, request.single)
+        await _run_post(client, message, peer, source, destination, request.single)
         return
     if source.text:
         await _rpc(
@@ -1131,7 +1265,7 @@ async def _run(client, message):
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
         return
-    sources = await _sources(client, source, request.single)
+    sources = await _sources(client, source, request.single, root_id)
     await _copy_media(client, sources, destination, message)
     await _delete_command(message)
 
@@ -1141,7 +1275,7 @@ async def _run(client, message):
     outgoing=True,
     ignore_edited=True,
     description="按消息链接或链接区间复制原文和媒体",
-    parameters="<起始链接> [结束链接] [-s|--single] [-c|--comments] 或 <视频链接> [-v|--video-only] / cancel（或回复含链接的消息）",
+    parameters="<起始链接> [结束链接] [-s|--single] [-c|--comments] [-v|--video-only] [--checkpoint] / cancel / resume [clear]",
 )
 async def linkcopy(client: Client, message: Message):
     # 来源读取使用当前账号，禁止 sudo 用户通过本命令读取账号的私有频道。
@@ -1153,6 +1287,8 @@ async def linkcopy(client: Client, message: Message):
     _active.add(key)
     try:
         await _run(client, message)
+    except BatchStopped:
+        await _status(message, "下载已停止，未发送内容。")
     except Exception as exc:  # noqa: BLE001 — 在命令边界统一显示错误，避免框架上传诊断数据。
         if not isinstance(exc, (LinkCopyError, errors.RPCError, OSError, TimeoutError)):
             log.error("linkcopy failed: %s", type(exc).__name__)

@@ -42,7 +42,7 @@ class LinkCopyDownloadTests(unittest.IsolatedAsyncioTestCase):
             file_reference=b"reference",
         ).encode()
         return Message(
-            id=42, chat=self.command.chat,
+            id=42, chat=self.origin,
             video=Video(
                 file_id=file_id, file_unique_id="unique", codec="h264",
                 width=1280, height=720, duration=10, file_size=size or len(self.data),
@@ -82,6 +82,36 @@ class LinkCopyDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(target.exists(), "原生回退前必须删除并行下载留下的残片")
         target.write_bytes(self.data)
         return str(target)
+
+    async def test_cancel_command_stops_single_parallel_download_and_drains_workers(self):
+        self.set_source(self.video())
+        self.reject_first_send("send_video")
+        started = asyncio.Event()
+
+        async def hang(*args, **kwargs):
+            self.inflight += 1
+            if self.inflight == 4:
+                started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.inflight -= 1
+
+        self.session.invoke.side_effect = hang
+        task = asyncio.create_task(module.linkcopy(self.client, self.command))
+        await asyncio.wait_for(started.wait(), 2)
+        cancel = Message(id=8, chat=self.command.chat, outgoing=True, client=self.client,
+                         reply_to_message_id=self.command.id)
+        cancel.arguments = "cancel"
+        await module.linkcopy(self.client, cancel)
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(self.inflight, 0)
+        self.assertFalse(module._downloads)
+        self.assertFalse(module._active)
+        self.assertEqual(self.client.get_file_semaphore._value, 1)
+        self.assertIn("下载已停止", self.client.edit_message_text.call_args.args[2])
+        self.client.send_video.assert_awaited_once()
+        self.client.delete_messages.assert_not_called()
 
     async def test_parallel_chunks_finish_out_of_order_without_corrupting_file(self):
         source = self.video()

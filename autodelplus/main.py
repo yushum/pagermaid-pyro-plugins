@@ -63,6 +63,7 @@ _MIN_SECONDS = 1
 _MAX_SECONDS = 30 * 86400
 _MAX_DISPLAY_ITEMS = 20
 _DELETE_BATCH_SIZE = 100       # 单次 delete_messages 的最大消息数
+_RESTORE_BATCH_SIZE = 100      # 分段读取 SQLite，避免长时间占用事件循环
 _MAX_RETRIES = 3               # 未知错误的最大重试次数
 _MAX_FLOOD_RETRIES = 10        # FloodWait 重排上限，防止无限循环
 _NAME_FETCH_TIMEOUT = 1.5      # 获取聊天名称的超时（秒）
@@ -94,6 +95,7 @@ class DeleteJob:
     source: str = field(compare=False)  # _SOURCE_CHAT / _SOURCE_GLOBAL
     retry_count: int = field(compare=False, default=0)
     flood_count: int = field(compare=False, default=0)
+    finished: bool = field(compare=False, default=False)  # 只剩本地清理，不重复发删除请求
 
     @property
     def key(self) -> Tuple[int, int]:
@@ -142,7 +144,7 @@ def _job_key(cid: int, mid: int) -> str:
 def _get_timer(cid: int) -> int:
     value = sqlite.get(_timer_key(cid), 0)
     # 类型防御：外部写入非 int 时视为未设置，避免比较/运算处抛错
-    return value if isinstance(value, int) else 0
+    return value if type(value) is int and _MIN_SECONDS <= value <= _MAX_SECONDS else 0
 
 def _set_timer(cid: int, seconds: int) -> None:
     sqlite[_timer_key(cid)] = seconds
@@ -216,9 +218,13 @@ def _extract_chat_target(args: str) -> Tuple[str, List[int]]:
         if not c.strip():
             continue
         try:
-            cids.append(int(c.strip()))
+            cid = int(c.strip())
         except ValueError:
             raise ValueError(f"'{c.strip()}' 不是有效的聊天 ID") from None
+        if cid == _GLOBAL_CID:
+            raise ValueError("聊天 ID 不能为 0；全局操作请显式使用 `global`。")
+        if cid not in cids:
+            cids.append(cid)
 
     if not cids:
         raise ValueError("请指定有效的聊天 ID")
@@ -335,6 +341,8 @@ class AutoDeleteScheduler:
         self.live: Dict[Tuple[int, int], DeleteJob] = {}
         self.chat_counts: Counter = Counter()
         self.wakeup = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.ready.set()
         self.worker_task: Optional[asyncio.Task] = None
 
     # ── 生命周期 ──
@@ -348,28 +356,32 @@ class AutoDeleteScheduler:
             if not self.worker_task.cancelled():
                 exc = self.worker_task.exception()
             logs.warning(f"[autodel] 检测到 worker 已退出 (exc={exc!r})，正在重启")
+        self.ready.clear()
         self.worker_task = asyncio.create_task(self.worker(client))
 
     async def init(self) -> None:
-        """在事件循环中恢复任务，恢复过程与取消操作顺序执行。"""
-        jobs = self._load_jobs_from_db()
-        for job in jobs:
-            if not isinstance(sqlite.get(_job_key(job.chat_id, job.message_id)), dict):
-                continue
-            if job.key in self.live:
-                continue
-            self.live[job.key] = job
-            self.chat_counts[job.chat_id] += 1
-            heapq.heappush(self.job_heap, job)
+        """分批恢复；管理命令等待恢复完成，新消息仍可直接入队。"""
+        self.ready.clear()
+        keys = [key for key in sqlite.keys() if isinstance(key, str)
+                and key.startswith((f"{_JOB_PREFIX}.", f"{_LEGACY_IDX_PREFIX}."))]
+        for start in range(0, len(keys), _RESTORE_BATCH_SIZE):
+            if start:
+                await asyncio.sleep(0)
+            for job in self._load_jobs_from_db(keys[start:start + _RESTORE_BATCH_SIZE]):
+                if job.key not in self.live:
+                    self.live[job.key] = job
+                    self.chat_counts[job.chat_id] += 1
+        self._rebuild_heap()
+        self.ready.set()
 
-    def _load_jobs_from_db(self) -> List[DeleteJob]:
+    def _load_jobs_from_db(self, keys=None) -> List[DeleteJob]:
         """加载全部任务；顺带迁移 v1 (含时间戳键) 与清理 v2 遗留索引键。"""
         jobs: List[DeleteJob] = []
         legacy_keys: List[str] = []
         job_prefix = f"{_JOB_PREFIX}."
         idx_prefix = f"{_LEGACY_IDX_PREFIX}."
         try:
-            for key in list(sqlite.keys()):
+            for key in keys if keys is not None else list(sqlite.keys()):
                 if not isinstance(key, str):
                     continue
                 if key.startswith(job_prefix):
@@ -378,7 +390,7 @@ class AutoDeleteScheduler:
                         try:
                             cid, mid = int(parts[2]), int(parts[3])
                             data = sqlite.get(key)
-                            if not isinstance(data, dict):
+                            if cid == _GLOBAL_CID or mid <= 0 or not isinstance(data, dict):
                                 raise ValueError
                             jobs.append(DeleteJob.from_dict(cid, mid, data))
                         except ValueError:
@@ -387,6 +399,8 @@ class AutoDeleteScheduler:
                     elif len(parts) == 5:  # v1: autodel.job.{ts}.{cid}.{mid}
                         try:
                             ts, cid, mid = int(parts[2]), int(parts[3]), int(parts[4])
+                            if ts < 0 or cid == _GLOBAL_CID or mid <= 0:
+                                raise ValueError
                         except ValueError:
                             logs.warning(f"[autodel] 已清理损坏的旧任务键: {key}")
                             legacy_keys.append(key)
@@ -403,6 +417,7 @@ class AutoDeleteScheduler:
                     legacy_keys.append(key)  # v2 索引结构已废弃
         except Exception as e:
             logs.error(f"[autodel] 恢复任务时发生异常: {e}", exc_info=True)
+            raise
         for key in legacy_keys:
             with contextlib.suppress(KeyError):
                 del sqlite[key]
@@ -412,14 +427,26 @@ class AutoDeleteScheduler:
 
     # ── 任务增删 ──
 
+    def _rebuild_heap(self) -> None:
+        # 仅在恢复或分发已退出后使用，此时没有在途任务。
+        self.job_heap = list(self.live.values())
+        heapq.heapify(self.job_heap)
+
+    def _compact_heap(self) -> None:
+        if len(self.job_heap) > max(128, 2 * len(self.live)):
+            # 取消可能发生在网络请求中；不要把已出堆的在途任务重新放入。
+            self.job_heap = [job for job in self.job_heap if self.live.get(job.key) is job]
+            heapq.heapify(self.job_heap)
+
     def add_job(self, job: DeleteJob) -> bool:
         key = job.key
         if key not in self.live:
             self.chat_counts[job.chat_id] += 1
         self.live[key] = job
         heapq.heappush(self.job_heap, job)
-        sqlite[_job_key(job.chat_id, job.message_id)] = job.to_dict()
+        self._compact_heap()
         self.wakeup.set()
+        sqlite[_job_key(job.chat_id, job.message_id)] = job.to_dict()
         return True
 
     def _db_del(self, cid: int, mid: int) -> None:
@@ -428,15 +455,16 @@ class AutoDeleteScheduler:
 
     def _forget(self, cid: int, mid: int) -> None:
         """从内存与 DB 中彻底移除一个任务。"""
+        self._db_del(cid, mid)
         job = self.live.pop((cid, mid), None)
         if job is not None:
             self.chat_counts[cid] -= 1
             if self.chat_counts[cid] <= 0:
                 del self.chat_counts[cid]
-        self._db_del(cid, mid)
 
     def _finish_job(self, job: DeleteJob) -> None:
         if self.live.get(job.key) is job:
+            job.finished = True
             self._forget(job.chat_id, job.message_id)
 
     def _retry_job(self, job: DeleteJob, delay: int) -> None:
@@ -460,6 +488,7 @@ class AutoDeleteScheduler:
         for cid, mid in victims:
             self._forget(cid, mid)
         if victims:
+            self._compact_heap()
             self.wakeup.set()
         return len(victims)
 
@@ -490,14 +519,18 @@ class AutoDeleteScheduler:
         return expired
 
     def _next_delay(self) -> Optional[float]:
+        while self.job_heap and self.live.get(self.job_heap[0].key) is not self.job_heap[0]:
+            heapq.heappop(self.job_heap)
         if not self.job_heap:
             return None
         return max(0.0, self.job_heap[0].due_at - time.time())
 
     async def worker(self, client) -> None:
-        await self.init()
+        self.ready.clear()
         while True:
             try:
+                if not self.ready.is_set():
+                    await self.init()
                 self.wakeup.clear()
                 expired = self._pop_expired(int(time.time()))
                 if expired:
@@ -520,11 +553,19 @@ class AutoDeleteScheduler:
         jobs_by_chat: Dict[int, List[DeleteJob]] = {}
         for job in jobs:
             jobs_by_chat.setdefault(job.chat_id, []).append(job)
-        for cid, chat_jobs in jobs_by_chat.items():
-            for i in range(0, len(chat_jobs), _DELETE_BATCH_SIZE):
-                await self._process_batch(client, cid, chat_jobs[i:i + _DELETE_BATCH_SIZE])
+        try:
+            for cid, chat_jobs in jobs_by_chat.items():
+                for i in range(0, len(chat_jobs), _DELETE_BATCH_SIZE):
+                    await self._process_batch(client, cid, chat_jobs[i:i + _DELETE_BATCH_SIZE])
+        except BaseException:
+            # 到期任务已整批出堆。SQLite 等异常中断分发时，不能遗失后续批次。
+            self._rebuild_heap()
+            raise
 
     async def _process_batch(self, client, cid: int, jobs: List[DeleteJob]) -> None:
+        for job in jobs:
+            if job.finished:
+                self._finish_job(job)
         jobs = [job for job in jobs if self.live.get(job.key) is job]
         if not jobs:
             return
@@ -545,25 +586,19 @@ class AutoDeleteScheduler:
                 else:
                     self._retry_job(job, wait + 1)
         except _DROP_ERRORS as e:
-            if len(jobs) > 1:
+            if len(jobs) > 1 and type(e).__name__ in (
+                "MessageDeleteForbidden", "MessageIdInvalid", "MessageIdsEmpty",
+            ):
                 # 批量中一条已不存在时，不能连带放弃其他有效消息。
                 for job in jobs:
                     await self._process_batch(client, cid, [job])
             else:
-                # 权限/对象不存在类错误：单条重试无意义。
-                job = jobs[0]
-                logs.info(
-                    f"[autodel] 放弃聊天 {cid} 的任务 "
-                    f"{job.message_id}: {type(e).__name__}"
-                )
-                self._finish_job(job)
-        except Exception as e:
-            if len(jobs) > 1:
-                # 拆批逐条重试，防止单条失败拖垮整批
+                logs.info(f"[autodel] 放弃聊天 {cid} 的 {len(jobs)} 个任务: {type(e).__name__}")
                 for job in jobs:
-                    await self._process_batch(client, cid, [job])
-            else:
-                job = jobs[0]
+                    self._finish_job(job)
+        except Exception as e:
+            # 网络故障等整批退避；只有明确的消息级拒绝才需要拆分。
+            for job in jobs:
                 job.retry_count += 1
                 if job.retry_count > _MAX_RETRIES:
                     logs.warning(
@@ -575,6 +610,8 @@ class AutoDeleteScheduler:
                     backoff = 5 * (3 ** (job.retry_count - 1))
                     self._retry_job(job, backoff)
         else:
+            for job in jobs:
+                job.finished = True
             for job in jobs:
                 self._finish_job(job)
 
@@ -822,6 +859,11 @@ async def auto_del(message: Message):
 
     is_remote = bool(remote_cids)
     target_cids = remote_cids if is_remote else [message.chat.id]
+    # 恢复期间不要漏取消尚未读取的持久化任务。
+    try:
+        await asyncio.wait_for(scheduler.ready.wait(), timeout=10)
+    except asyncio.TimeoutError:
+        return await message.edit("⚠️ 删除任务尚未恢复完成，请稍后重试。")
 
     if args.startswith("reset"):
         if is_remote:
