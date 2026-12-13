@@ -18,6 +18,9 @@ module = load_plugin("summarize_user")
 class SummarizeUserTests(unittest.TestCase):
     def setUp(self):
         sqlite.clear()
+        send = patch.object(bot, 'send_message', new_callable=AsyncMock)
+        self.send = send.start()
+        self.addCleanup(send.stop)
         self.user = User(id=42, first_name="本人", is_self=True)
         self.saved = Chat(id=42, type=ChatType.PRIVATE)
         self.group = Chat(id=-1001234567890, type=ChatType.SUPERGROUP)
@@ -26,20 +29,23 @@ class SummarizeUserTests(unittest.TestCase):
         return SimpleNamespace(chat=chat or self.saved, from_user=self.user, outgoing=False,
                                parameter=args, edit=AsyncMock(), reply=AsyncMock(), delete=AsyncMock())
 
-    def test_setapi_only_in_saved_messages_and_truthful_deletion_status(self):
+    def test_add_only_in_saved_messages_and_truthful_deletion_status(self):
         async def check():
             for chat in (self.group, Chat(id=9, type=ChatType.PRIVATE)):
-                cmd = self.command(["setapi", "dummy"], chat)
+                cmd = self.command('api add one model https://example.invalid dummy'.split(), chat)
                 await module.summarize_user(bot, cmd)
-                self.assertNotIn(module.API_KEY_KEY, sqlite)
+                self.assertNotIn(module.PROFILES_KEY, sqlite)
                 self.assertIn("收藏夹", cmd.edit.call_args.args[0])
                 self.assertNotIn("dummy", cmd.edit.call_args.args[0])
             for result in (True, False, OSError()):
-                cmd = self.command(["setapi", "dummy"])
+                sqlite.clear()
+                cmd = self.command('api add one model https://example.invalid dummy'.split())
                 cmd.delete.side_effect = [result]
                 await module.summarize_user(bot, cmd)
-                self.assertEqual(sqlite[module.API_KEY_KEY], "dummy")
-                self.assertEqual("无法确认" in cmd.reply.call_args.args[0], result is not True)
+                self.assertEqual(module._settings()['profiles']['one']['key'], 'dummy')
+                text = self.send.call_args.args[1] if result is True else cmd.edit.call_args.args[0]
+                self.assertEqual('无法确认' in text, result is not True)
+                self.assertNotIn('dummy', text)
         asyncio.run(check())
 
     def test_foreign_message_or_private_link_is_not_analyzed(self):
@@ -91,24 +97,27 @@ class SummarizeUserTests(unittest.TestCase):
 
     def test_model_context_and_price_are_validated_and_scoped(self):
         async def check():
-            model = module.DEFAULT_MODEL
-            for values in (["setcontext", "4000"], ["setprice", "NaN", "2"], ["setprice", "1", "-1"]):
-                await module.summarize_user(bot, self.command(values))
-            await module.summarize_user(bot, self.command(["setprice", "1", "2"], self.group))
-            self.assertNotIn(module._price_key(model), sqlite)
-            self.assertNotIn(module._context_key(model), sqlite)
-            await module.summarize_user(bot, self.command(["setcontext", "8192"]))
-            await module.summarize_user(bot, self.command(["setprice", "1", "2"]))
-            texts = ["a" * 4500] * 2
-            plan = module._plan_analysis(texts, model)
+            module._manage(module._settings(), 'add one model https://example.invalid dummy')
+            module._manage(module._settings(), 'copy one other')
+            def profile(name='one'):
+                return module._settings()['profiles'][name]
+            for values in ('context 4000', 'price NaN 2', 'price 1 -1'):
+                await module.summarize_user(bot, self.command(('api edit one ' + values).split()))
+            await module.summarize_user(bot, self.command('api edit one price 1 2'.split(), self.group))
+            self.assertNotIn('price', profile())
+            self.assertNotIn('context', profile())
+            await module.summarize_user(bot, self.command('api edit one context 8192'.split()))
+            await module.summarize_user(bot, self.command('api edit one price 1 2'.split()))
+            texts = ['a' * 4500] * 2
+            plan = module._plan_analysis(texts, profile())
             self.assertEqual(len(plan.chunks), 2)
             self.assertIn('3 次 API', plan.preview)
             self.assertIn(f'${(plan.input_tokens + 2 * plan.output_tokens) / 1000000:.6f}', plan.preview)
-            other = module._plan_analysis(texts, 'other')
+            other = module._plan_analysis(texts, profile('other'))
             self.assertEqual(len(other.chunks), 1)
             self.assertIn('未配置单价', other.preview)
-            await module.summarize_user(bot, self.command(["setprice", "clear"]))
-            self.assertNotIn(module._price_key(model), sqlite)
+            await module.summarize_user(bot, self.command('api edit one price clear'.split()))
+            self.assertIsNone(profile()['price'])
         asyncio.run(check())
 
     def test_confirmation_is_bound_to_chat_topic_and_code(self):
@@ -163,7 +172,7 @@ class SummarizeUserTests(unittest.TestCase):
                     if action == 'cancel':
                         args = ['cancel']
                     else:
-                        sqlite[module.BASE_URL_KEY] = 'https://changed.invalid/v1'
+                        module._manage(module._settings(), 'edit default url https://changed.invalid/v1 replacement')
                         args = ['confirm', module._pending_confirmations[self.group.id][1]]
                     await module.summarize_user(client, self.command(args, self.group))
                     await asyncio.wait_for(task, 1)
@@ -290,7 +299,7 @@ class SummarizeUserTests(unittest.TestCase):
     def test_config_hides_address_and_key_fragments_outside_saved_messages(self):
         sqlite[module.API_KEY_KEY] = "abcd-secret-wxyz"
         sqlite[module.BASE_URL_KEY] = "https://private.invalid/v1"
-        cmd = self.command(["showconfig"], self.group)
+        cmd = self.command(['api', 'show'], self.group)
         asyncio.run(module.summarize_user(bot, cmd))
         text = cmd.edit.call_args.args[0]
         self.assertNotIn("private.invalid", text)

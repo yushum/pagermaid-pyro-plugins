@@ -20,16 +20,7 @@ summarize_user — PagerMaid-Pyro 插件
     ,summarize_user confirm <确认码>      — 确认大型分析
     ,summarize_user cancel               — 停止当前对话的分析
 
-  配置命令：
-    ,summarize_user setapi <API_KEY>     — 设置 API 密钥
-    ,summarize_user seturl <BASE_URL>    — 设置 API 地址
-    ,summarize_user setmodel <MODEL>     — 设置模型名称
-    ,summarize_user setcontext <token>   — 设置当前模型上下文长度
-    ,summarize_user setprice <输入> <输出> — 设置每百万 token 美元单价
-    ,summarize_user setdisplay <NAME>    — 设置输出显示的模型名称
-    ,summarize_user setprompt <PROMPT>   — 自定义 System Prompt
-    ,summarize_user resetprompt          — 恢复默认 System Prompt
-    ,summarize_user showconfig           — 查看当前配置
+  别名 ,su；分析时可用 -a <名称> 临时选择配置。收藏夹发送 ,su api help 查看配置命令。
 """
 
 import asyncio
@@ -38,6 +29,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from decimal import Decimal
 from typing import List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
@@ -171,40 +163,21 @@ _http_client = httpx.AsyncClient(
 )
 _api_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
-# ---------------------------------------------------------------------------
-# 配置子命令映射（可扩展）
-# ---------------------------------------------------------------------------
-_CONFIG_COMMANDS = {
-    "setapi": {
-        "key": API_KEY_KEY,
-        "label": "API_KEY",
-        "sensitive": True,
-    },
-    "seturl": {
-        "key": BASE_URL_KEY,
-        "label": "BASE_URL",
-        "sensitive": False,
-        "validator": lambda v: _valid_api_url(v),
-        "validator_msg": "API 地址必须使用 HTTPS；仅 localhost/127.0.0.1/[::1] 可使用 HTTP。",
-    },
-    "setmodel": {
-        "key": MODEL_KEY,
-        "label": "MODEL",
-        "sensitive": False,
-    },
-    "setdisplay": {
-        "key": DISPLAY_MODEL_KEY,
-        "label": "DISPLAY_MODEL",
-        "sensitive": False,
-        "join_args": True,
-    },
-    "setprompt": {
-        "key": PROMPT_KEY,
-        "label": "自定义 System Prompt",
-        "sensitive": False,
-        "join_args": True,
-    },
-}
+PROFILES_KEY = 'summarize_user_profiles_v3'
+MAX_PROFILES = 20
+_pending_deletes = {}
+_API_HELP = """仅收藏夹：,su api 后接以下命令
+list / show [名称] / use <名称>
+add <名称> <模型> <地址> <密钥>
+也可在 add <名称> 后换行，每行写 字段=值
+edit <名称> <字段> <值>
+字段：model、key、url（后附新密钥）、display、context、price（输入 输出）、prompt
+price、display、prompt 可用 clear 清除
+prompt <全局提示词或 clear>
+copy / rename <原名称> <新名称>
+del <名称>（60 秒内确认）
+test [名称或 all]（可能产生费用）/ models [名称]
+分析：,su [-a 名称] [数量] [用户]，支持 -l 和 -g"""
 
 
 # ===================================================================
@@ -221,7 +194,7 @@ def _mask_sensitive(value: str) -> str:
     """对敏感值做脱敏显示，仅保留首尾各 4 个字符。"""
     if len(value) <= 10:
         return "****"
-    return f"{value[:4]}{'*' * (len(value) - 8)}{value[-4:]}"
+    return f"{value[:4]}****{value[-4:]}"
 
 
 def _valid_api_url(value: str) -> bool:
@@ -459,7 +432,7 @@ def _normalize_peer_identifier(value: object) -> object:
     return value
 
 
-def _extract_flags(args: list) -> Tuple[list, Optional[object], Optional[str]]:
+def _extract_flags(args: list) -> Tuple[list, Optional[object], Optional[str], Optional[str]]:
     """
     从参数列表中提取标志参数。
 
@@ -467,20 +440,25 @@ def _extract_flags(args: list) -> Tuple[list, Optional[object], Optional[str]]:
       -g / --group <群组标识>    指定远程群组
       -l / --link  <消息链接>    通过消息链接指定群组和用户
 
-    返回:
-        (clean_args, group_identifier, message_link)
+      -a / --api   <名称或序号>  仅本次分析选用指定配置
     """
-    if not args:
-        return [], None, None
-
+    profile_name = None
     clean = []
     group_id = None
     msg_link = None
     i = 0
 
     while i < len(args):
-        if args[i] in ("-g", "--group", "-l", "--link"):
-            if group_id is not None or msg_link is not None or i + 1 >= len(args):
+        if args[i].startswith(('-a=', '--api=')):
+            raise ValueError('请用空格分隔：-a <配置名称或序号>。')
+        if args[i] in ('-a', '--api'):
+            if profile_name is not None or i + 1 >= len(args) or args[i + 1].startswith('-'):
+                raise ValueError('请只指定一次 -a <配置名称或序号>。')
+            profile_name = args[i + 1]
+            i += 2
+        elif args[i] in ("-g", "--group", "-l", "--link"):
+            if (group_id is not None or msg_link is not None or i + 1 >= len(args)
+                    or args[i + 1] in ('-a', '--api')):
                 raise ValueError("请只指定一个有效的 -g 群组或 -l 消息链接。")
             if args[i] in ("-g", "--group"):
                 group_id = _normalize_peer_identifier(args[i + 1])
@@ -493,7 +471,7 @@ def _extract_flags(args: list) -> Tuple[list, Optional[object], Optional[str]]:
             clean.append(args[i])
             i += 1
 
-    return clean, group_id, msg_link
+    return clean, group_id, msg_link, profile_name
 
 
 # ===================================================================
@@ -501,41 +479,249 @@ def _extract_flags(args: list) -> Tuple[list, Optional[object], Optional[str]]:
 # ===================================================================
 
 
-async def _handle_config(args: list, message: Message) -> Optional[bool]:
-    """处理配置和工具子命令。返回 True 表示已处理，None 表示不是子命令。"""
+def _settings():
+    """首次使用时迁移当前模型；先写完整记录，清空配置后也不再回读旧密钥。"""
+    state = sqlite.get(PROFILES_KEY)
+    if state is None:
+        state = {'default': None, 'profiles': {}, 'prompt': sqlite.get(PROMPT_KEY)}
+        key = sqlite.get(API_KEY_KEY)
+        if key:
+            model = sqlite.get(MODEL_KEY, DEFAULT_MODEL)
+            state['default'] = 'default'
+            state['profiles']['default'] = {
+                'key': key, 'url': sqlite.get(BASE_URL_KEY, DEFAULT_BASE_URL), 'model': model,
+                'display': sqlite.get(DISPLAY_MODEL_KEY), 'context': sqlite.get(_context_key(model), DEFAULT_CONTEXT),
+                'price': sqlite.get(_price_key(model)),
+            }
+        sqlite[PROFILES_KEY] = state
+        for old in (API_KEY_KEY, BASE_URL_KEY, MODEL_KEY, DISPLAY_MODEL_KEY, PROMPT_KEY):
+            sqlite.pop(old, None)
+    return state
+
+
+def _select(state, name=None):
+    profiles = state['profiles']
+    if name is None:
+        name = state['default']
+    elif name.isascii() and name.isdigit() and len(name) <= 2 and 1 <= int(name) <= len(profiles):
+        name = list(profiles)[int(name) - 1]
+    if name not in profiles:
+        raise AnalysisError('找不到 API 配置，请在收藏夹发送 ,su api 查看或添加。')
+    return name, profiles[name]
+
+
+def _new_name(profiles, name):
+    if not re.fullmatch(r'[\w-]{1,32}', name) or name.isdigit() or name.startswith('-') or name.lower() == 'all':
+        raise AnalysisError('名称限 1–32 个字母、汉字、数字、下划线或短横线，不可为纯数字、all 或以 - 开头。')
+    if name in profiles:
+        raise AnalysisError('名称已存在，请用 edit 修改。')
+
+
+def _fields(values):
+    result = {}
+    for field, value in values.items():
+        value = value.strip()
+        if not value:
+            raise AnalysisError('字段值不能为空。')
+        if field in ('key', 'model', 'url'):
+            if any(c.isspace() or not c.isprintable() for c in value):
+                raise AnalysisError('密钥、地址和模型不能包含空白或控制字符。')
+            if field == 'url' and (not _valid_api_url(value) or '\\' in value or '?' in value or '#' in value):
+                raise AnalysisError('请使用不含查询参数、片段和用户信息的 HTTPS 地址；仅本机允许 HTTP。')
+            if field == 'key' and not value.isascii():
+                raise AnalysisError('请检查密钥格式。')
+        elif field == 'context':
+            if not re.fullmatch(r'[0-9]{4,7}', value) or not 8192 <= int(value) <= 1000000:
+                raise AnalysisError('上下文长度应为 8192–1000000 token。')
+            value = int(value)
+        elif field == 'price':
+            parts = value.replace(',', ' ').split()
+            if value == 'clear':
+                value = None
+            elif len(parts) == 2 and all(re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,8})?', x) for x in parts):
+                value = tuple(parts)
+            else:
+                raise AnalysisError('请输入两个非负单价（美元/百万 token）或 clear。')
+        elif field in ('display', 'prompt'):
+            if value == 'clear':
+                value = None
+        else:
+            raise AnalysisError('未知字段，发送 ,su api help 查看用法。')
+        result[field] = value
+    return result
+
+
+def _parse_add(raw):
+    lines = raw.strip().splitlines()
+    if len(lines) == 1:
+        args = lines[0].split()
+        if len(args) != 5:
+            raise AnalysisError('用法：,su api add <名称> <模型> <地址> <密钥>')
+        return _fields(dict(zip(('model', 'url', 'key'), args[2:])))
+    if len(lines[0].split()) != 2:
+        raise AnalysisError('多行模式首行只写 ,su api add <名称>。')
+    values = {}
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        field, sep, value = line.partition('=')
+        field = field.strip().lower()
+        if not sep or field in values:
+            raise AnalysisError('请每行填写一个不重复的 字段=值。')
+        values[field] = value
+    if not {'key', 'model', 'url'} <= values.keys():
+        raise AnalysisError('请填写 model、url 和 key。')
+    return _fields(values)
+
+
+def _describe(state, name, profile):
+    price = profile.get('price')
+    prompt = '独立' if profile.get('prompt') else '全局' if state.get('prompt') else '内置'
+    url = profile['url'].split('?')[0].split('#')[0]
+    return '\n'.join((
+        f"{'⭐ ' if state['default'] == name else ''}{name}",
+        f"模型：{_shorten(profile['model'])}", f"显示：{_shorten(profile.get('display') or profile['model'])}",
+        f"地址：{_shorten(url, 300)}", f"密钥：{_mask_sensitive(profile['key'])}",
+        f"上下文：{profile.get('context', DEFAULT_CONTEXT)} token",
+        f"单价（美元/百万 token）：{' / '.join(price) if price else '未设置'}", f'提示词：{prompt}',
+    ))
+
+
+def _manage(state, raw):
+    """在单个事件循环轮次内校验并提交，避免异步操作覆盖并发配置。"""
+    profiles = state['profiles']
+    action, *args = raw.split() or ['list']
+    if action == 'help':
+        return _API_HELP
+    if action == 'list' and not args:
+        lines = ['API 配置（⭐ 默认）']
+        for i, (name, p) in enumerate(profiles.items(), 1):
+            mark = '⭐' if name == state['default'] else '  '
+            lines.append(f"{mark}{i}. {name} · {_shorten(p.get('display') or p['model'], 32)} · "
+                         f"{_shorten(urlsplit(p['url']).hostname, 32)}")
+        return '\n'.join(lines + ['添加：,su api add <名称> <模型> <地址> <密钥>', '更多：,su api help'])
+    if action == 'show' and len(args) <= 1:
+        return _describe(state, *_select(state, *args))
+    if action in ('add', 'copy') and len(profiles) >= MAX_PROFILES:
+        raise AnalysisError(f'最多保存 {MAX_PROFILES} 个配置。')
+    if action == 'prompt' and args:
+        state['prompt'] = _fields({'prompt': raw.split(None, 1)[1]})['prompt']
+        result = '已更新全局提示词。'
+    elif action == 'add' and args:
+        name = args[0]
+        _new_name(profiles, name)
+        profile = _parse_add(raw)
+        profiles[name] = profile
+        if not state['default']:
+            state['default'] = name
+        result = '已添加 ' + _describe(state, name, profile)
+    elif args and action in ('use', 'edit', 'copy', 'rename', 'del'):
+        name, profile = _select(state, args[0])
+        if action == 'use' and len(args) == 1:
+            state['default'] = name
+            result = f'默认 API：{name}'
+        elif action in ('copy', 'rename') and len(args) == 2:
+            new = args[1]
+            _new_name(profiles, new)
+            if action == 'rename':
+                state['profiles'] = {new if k == name else k: p for k, p in profiles.items()}
+                if state['default'] == name:
+                    state['default'] = new
+            else:
+                profiles[new] = profile.copy()
+            result = f'{name} → {new}'
+        elif action == 'edit' and len(args) >= 3:
+            field = args[1].lower()
+            if field == 'url':
+                if len(args) != 4:
+                    raise AnalysisError('更换地址必须同时提供密钥：edit <名称> url <新地址> <新密钥>')
+                change = {'url': args[2], 'key': args[3]}
+            else:
+                change = {field: raw.split(None, 3)[3]}
+            profiles[name] = {**profile, **_fields(change)}
+            result = f'已更新 {name} 的 {field}。'
+        elif action == 'del' and args[1:] in ([], ['confirm']):
+            if state['default'] == name and len(profiles) > 1:
+                raise AnalysisError('请先用 ,su api use <名称> 切换默认配置。')
+            if len(args) == 1:
+                _pending_deletes[name] = time.monotonic() + 60
+                return f'确认删除 {name}？60 秒内发送 ,su api del {name} confirm'
+            if args[0] != name or time.monotonic() >= _pending_deletes.pop(name, 0):
+                raise AnalysisError('请先按名称发起删除，确认有效期 60 秒。')
+            del profiles[name]
+            if not profiles:
+                state['default'] = None
+            result = f'已删除 {name}。'
+        else:
+            raise AnalysisError(_API_HELP)
+    else:
+        raise AnalysisError(_API_HELP)
+    sqlite[PROFILES_KEY] = state
+    _pending_deletes.clear()
+    return '✅ ' + result
+
+
+async def _test_profile(name, profile):
+    started = time.monotonic()
+    diagnostics = {}
+    try:
+        await asyncio.wait_for(_call_llm(
+            'ping', 'Respond only OK.', profile['key'], profile['url'], profile['model'],
+            output_tokens=256, diagnostics=diagnostics,
+        ), timeout=30)
+    except asyncio.TimeoutError:
+        return f'❌ {name}：测试超时。'
+    except AnalysisError as exc:
+        return f'❌ {name}：{exc}'
+    return (f"✅ {name} · {_shorten(profile['model'], 32)} · HTTP {diagnostics['status']} · "
+            f"{time.monotonic() - started:.2f}s · {diagnostics['parameter']}")
+
+
+async def _diagnose(state, action, name=None):
+    if action == 'test' and name == 'all':
+        if not state['profiles']:
+            raise AnalysisError('尚未添加 API。')
+        # 分批启动，避免排队等待连接的时间占用后续配置的测试超时。
+        items = list(state['profiles'].items())
+        lines = []
+        for i in range(0, len(items), MAX_CONCURRENT_REQUESTS):
+            batch = items[i:i + MAX_CONCURRENT_REQUESTS]
+            lines.extend(await asyncio.gather(*(_test_profile(n, p) for n, p in batch)))
+        return '\n'.join(lines)
+    name, profile = _select(state, name)
+    if action == 'test':
+        return await _test_profile(name, profile)
+    if not _valid_api_url(profile['url']):
+        raise AnalysisError('API 地址无效。')
+    parts = urlsplit(_build_chat_completions_url(profile['url']))
+    endpoint = parts._replace(path=parts.path.removesuffix('/chat/completions') + '/models').geturl()
+    try:
+        async with _api_semaphore:
+            response = await _http_client.get(endpoint, headers={'Authorization': 'Bearer ' + profile['key']})
+        response.raise_for_status()
+        data = response.json()
+    except httpx.HTTPStatusError as exc:
+        raise AnalysisError(f'HTTP {exc.response.status_code}，请检查服务是否支持 /models。') from None
+    except (httpx.RequestError, ValueError):
+        raise AnalysisError('查询模型失败，请检查网络和接口格式。') from None
+    if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+        raise AnalysisError('接口未返回模型列表。')
+    models = sorted({item['id'] for item in data['data'] if isinstance(item, dict)
+                     and isinstance(item.get('id'), str) and re.fullmatch(r'[\w.:/@+-]{1,128}', item['id'])
+                     and profile['key'] not in item['id']})
+    lines = [f'{name}：{len(models)} 个模型']
+    for model in models:
+        if _telegram_length('\n'.join(lines + [model])) > 3900:
+            lines.append('…列表过长，仅显示部分模型。')
+            break
+        lines.append(model)
+    return '\n'.join(lines)
+
+
+async def _handle_config(args: list, message: Message, client: Client) -> Optional[bool]:
     if not args:
         return None
-
-    sub = args[0].lower()
-
-    sender = message.from_user
-    saved = (sender and sender.is_self and message.chat.type == ChatType.PRIVATE
-             and message.chat.id == sender.id)
-    if sub in ("setapi", "seturl", "setcontext", "setprice"):
-        if not saved:
-            # 覆盖误发的命令，不能保证其他人此前没有看到原文。
-            await message.edit("❌ 此设置仅可在收藏夹中修改。若已在此处发送密钥，请立即更换。")
-            return True
-
-    if sub in ("setcontext", "setprice"):
-        model = sqlite.get(MODEL_KEY, DEFAULT_MODEL)
-        if sub == "setcontext":
-            if len(args) != 2 or not re.fullmatch(r"[0-9]{4,7}", args[1]) or not 8192 <= int(args[1]) <= 1000000:
-                await message.edit("请输入当前模型的上下文长度（8192–1000000 token）。")
-                return True
-            sqlite[_context_key(model)] = int(args[1])
-        elif args[1:] == ["clear"]:
-            sqlite.pop(_price_key(model), None)
-        elif len(args) == 3 and all(re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,8})?", x) for x in args[1:]):
-            sqlite[_price_key(model)] = tuple(args[1:])
-        else:
-            await message.edit("用法：setprice <输入单价> <输出单价>（美元/百万 token），或 setprice clear。")
-            return True
-        await message.edit("✅ 已更新当前模型设置。可用 showconfig 查看。")
-        return True
-
-    # --- getid ---
-    if sub == "getid":
+    if args[0] == 'getid':
         lines = [f"📍 **当前对话 ID**: `{message.chat.id}`"]
         chat_title = getattr(message.chat, "title", None)
         if chat_title:
@@ -550,72 +736,44 @@ async def _handle_config(args: list, message: Message) -> Optional[bool]:
         await message.edit("\n".join(lines))
         return True
 
-    # --- showconfig ---
-    if sub == "showconfig":
-        api_key = sqlite.get(API_KEY_KEY)
-        base_url = sqlite.get(BASE_URL_KEY, DEFAULT_BASE_URL)
-        model = sqlite.get(MODEL_KEY, DEFAULT_MODEL)
-        has_custom_prompt = PROMPT_KEY in sqlite
-
-        display_model = sqlite.get(DISPLAY_MODEL_KEY)
-        key_status = _mask_sensitive(api_key) if saved and api_key else "已设置"
-        url_status = base_url.split('?')[0].split('#')[0] if saved else "仅收藏夹可见"
-        lines = [
-            "⚙️ **当前配置**\n",
-            f"- **API_KEY**: {key_status if api_key else '❌ 未设置'}",
-            f"- **BASE_URL**: `{url_status}`",
-            f"- **MODEL**: `{model}`",
-            f"- **显示名称**: `{display_model}`" if display_model else "- **显示名称**: 📝 默认（与 MODEL 相同）",
-            f"- **System Prompt**: {'✅ 自定义' if has_custom_prompt else '📝 默认'}",
-        ]
-        if saved:
-            prices = sqlite.get(_price_key(model))
-            price_text = " / ".join(prices) if prices else "未设置"
-            lines += [f"- 上下文：{sqlite.get(_context_key(model), DEFAULT_CONTEXT)} token",
-                      f"- 输入 / 输出单价（美元/百万 token）：{price_text}"]
-        await message.edit("\n".join(lines))
-        return True
-
-    # --- resetprompt ---
-    if sub == "resetprompt":
-        if PROMPT_KEY in sqlite:
-            del sqlite[PROMPT_KEY]
-        await message.edit("✅ 已恢复默认 System Prompt。")
-        return True
-
-    # --- 通用 set 命令 ---
-    cfg = _CONFIG_COMMANDS.get(sub)
-    if cfg is None:
+    raw = (getattr(message, 'arguments', None) or ' '.join(args)).strip()
+    command, *rest = raw.split(None, 1)
+    if command.lower() != 'api':
+        if command.lower() in ('setapi', 'seturl', 'setmodel', 'setdisplay', 'setcontext', 'setprice',
+                               'setprompt', 'resetprompt', 'showconfig'):
+            await message.edit('配置命令已更换，请在收藏夹发送 ,su api help。若误发密钥，请立即更换。')
+            return True
         return None
-
-    if len(args) < 2:
-        await message.edit(f"❌ 请提供 {cfg['label']} 的值。")
+    sender = message.from_user
+    if not (sender and sender.is_self and message.chat.type == ChatType.PRIVATE and message.chat.id == sender.id):
+        await message.edit('❌ API 管理仅限收藏夹。若在此处发送过密钥，请立即更换。')
         return True
-
-    value = " ".join(args[1:]) if cfg.get("join_args") else args[1]
-
-    validator = cfg.get("validator")
-    if validator and not validator(value):
-        await message.edit(f"❌ {cfg.get('validator_msg', '输入值格式不正确。')}")
-        return True
-
-    sqlite[cfg["key"]] = value
-
-    if cfg.get("sensitive"):
+    raw = rest[0] if rest else 'list'
+    action, *params = raw.split()
+    sensitive = action.lower() in ('add', 'edit')
+    if sensitive:
         try:
             deleted = await message.delete()
         except Exception:
             deleted = False
-        try:
-            if deleted:
-                await message.reply("✅ 已设置 API_KEY，包含密钥的命令已删除。")
-            else:
-                await message.reply("⚠️ 已设置 API_KEY，但无法确认密钥消息已删除，请手动检查并删除。")
-        except Exception:
-            log.warning("无法发送 setapi 确认消息，删除确认：%s", bool(deleted))
+    try:
+        state = _settings()
+        if action in ('test', 'models') and len(params) <= 1:
+            text = await _diagnose(state, action, *params)
+        else:
+            text = _manage(state, raw)
+    except AnalysisError as exc:
+        text = f'❌ {exc}'
+    except Exception as exc:
+        log.error('API 配置操作异常：%s', type(exc).__name__)
+        text = '❌ API 操作失败，请检查配置。'
+    if sensitive and deleted:
+        # 命令已删除，不能用 reply 引用原消息。
+        await client.send_message(message.chat.id, text, parse_mode=ParseMode.DISABLED)
     else:
-        await message.edit(f"✅ 已成功设置 {cfg['label']}。")
-
+        if sensitive:
+            text += '\n⚠️ 无法确认原命令已删除，请手动检查。'
+        await message.edit(text, parse_mode=ParseMode.DISABLED)
     return True
 
 
@@ -824,9 +982,9 @@ class AnalysisPlan(NamedTuple):
     needs_confirmation: bool
 
 
-def _plan_analysis(texts, model):
-    context = sqlite.get(_context_key(model), DEFAULT_CONTEXT)
-    custom = sqlite.get(PROMPT_KEY)
+def _plan_analysis(texts, profile, global_prompt=None):
+    context = profile.get('context', DEFAULT_CONTEXT)
+    custom = profile.get('prompt') or global_prompt
     prompt_size = max(_estimated_tokens(p + _DATA_RULE) for p in (
         custom or DEFAULT_SYSTEM_PROMPT, MAP_SYSTEM_PROMPT, custom or REDUCE_SYSTEM_PROMPT))
     # 预留包装文字、角色标识和最终输出；默认维持原先每块约 12000 token。
@@ -849,7 +1007,7 @@ def _plan_analysis(texts, model):
         inputs += count * _estimated_tokens(MAP_SYSTEM_PROMPT + _DATA_RULE) + min(budget, count * (MAP_OUTPUT_TOKENS + 50))
         outputs += count * MAP_OUTPUT_TOKENS
     preview = f"预计 {calls} 次 API 请求，输入约 {inputs} token，输出额度共 {outputs} token。"
-    prices = sqlite.get(_price_key(model))
+    prices = profile.get('price')
     if prices:
         cost = (Decimal(prices[0]) * inputs + Decimal(prices[1]) * outputs) / 1000000
         preview += f"\n按输出额度估算约 ${cost:.6f}，以实际账单为准。"
@@ -957,7 +1115,7 @@ async def _call_llm(
     api_key: str,
     base_url: str,
     model: str,
-    *, context=DEFAULT_CONTEXT, output_tokens=MAX_OUTPUT_TOKENS,
+    *, context=DEFAULT_CONTEXT, output_tokens=MAX_OUTPUT_TOKENS, diagnostics=None,
 ) -> Completion:
     """将截断状态与模型输出分开，避免合并摘要时丢失警告。"""
     system_prompt += _DATA_RULE
@@ -990,6 +1148,8 @@ async def _call_llm(
                     endpoint, json={**payload, param: output_tokens}, headers=headers
                 )
                 response.raise_for_status()
+                if diagnostics is not None:
+                    diagnostics.update(status=response.status_code, parameter=param)
                 break
             except httpx.TimeoutException:
                 raise AnalysisError("API 请求超时，请检查网络连接或稍后重试。") from None
@@ -1031,7 +1191,7 @@ async def _map_reduce_summary(
     Args:
         progress_callback: 可选的 async 回调函数，接收进度文本。
     """
-    plan = plan or _plan_analysis(texts, model)
+    plan = plan or _plan_analysis(texts, {}, _settings().get('prompt'))
     chunks = plan.chunks
     total_chunks = len(chunks)
 
@@ -1114,29 +1274,11 @@ async def _map_reduce_summary(
 # ===================================================================
 
 
-@listener(
-    is_plugin=True,
-    command="summarize_user",
-    ignore_edited=True,
-    description=(
-        "对用户发言进行总结画像\n\n"
-        "消息链接分析（私密群/无用户名皆可）：\n"
-        "  ,summarize_user -l <消息链接> [数量]\n\n"
-        "远程群组分析（在当前对话显示结果）：\n"
-        "  ,summarize_user -g <群组> [数量] <用户>\n\n"
-        "群内分析：\n"
-        "  ,summarize_user [数量] [用户]\n\n"
-        "工具：getid / confirm <确认码> / cancel（停止当前对话分析）\n"
-        "仅收藏夹：setapi / seturl / setcontext <token> / setprice <输入单价> <输出单价>\n"
-        "其他配置：setmodel / setdisplay / setprompt / resetprompt / showconfig"
-    ),
-    parameters="[-l <链接>] [-g <群组>] [数量] [用户] / cancel / getid / setapi / setdisplay / showconfig",
-)
 async def summarize_user(client: Client, message: Message) -> None:
     if not message.outgoing and not getattr(message.from_user, "is_self", False):
         return  # 不允许 sudo 用户修改 API 配置或读取其他群组。
-    args = message.parameter or []
-    if await _handle_config(args, message):
+    args = ' '.join(message.parameter or []).split()
+    if await _handle_config(args, message, client):
         return
     chat_id = message.chat.id
     running = _active_tasks.get(chat_id)
@@ -1166,22 +1308,24 @@ async def summarize_user(client: Client, message: Message) -> None:
         _active_tasks.pop(chat_id, None)
 
 
+for _command in ('summarize_user', 'su'):
+    listener(is_plugin=True, command=_command, ignore_edited=True,
+             description='用户画像分析。收藏夹发送 ,su api help 管理配置。-a 仅本次生效。',
+             parameters='[-a 名称] [-l 链接 | -g 群组] [数量] [用户] / cancel / confirm / getid / api')(summarize_user)
+
+
 async def _analyze(client: Client, message: Message, args: list) -> None:
-    # ---- 2. 检查 API 配置 ----
-    api_key = sqlite.get(API_KEY_KEY)
-    base_url = sqlite.get(BASE_URL_KEY, DEFAULT_BASE_URL)
-    model = sqlite.get(MODEL_KEY, DEFAULT_MODEL)
-
-    if not api_key:
-        return await message.edit(
-            "❌ 未设置 API_KEY，请在收藏夹使用 `,summarize_user setapi <API_KEY>` 进行设置。"
-        )
-
-    # ---- 3. 提取标志参数 ----
+    # 在抓取和确认前解析序号，避免默认配置或列表顺序变化导致请求被转发。
     try:
-        clean_args, group_identifier, message_link = _extract_flags(args)
+        clean_args, group_identifier, message_link, requested = _extract_flags(args)
+        state = _settings()
+        name, selected = _select(state, requested)
     except ValueError as exc:
         return await message.edit(f"❌ {exc}")
+    profile = selected.copy()
+    api_key, base_url, model = profile['key'], profile['url'], profile['model']
+    display_model = _shorten(profile.get('display') or model)
+    global_prompt = state.get('prompt')
 
     # ---- 4. 根据模式确定 chat_id 和 target_user ----
     target_user = None
@@ -1315,13 +1459,12 @@ async def _analyze(client: Client, message: Message, args: list) -> None:
 
     # ---- 7. 先冻结分析计划；需确认时，未批准前不向 API 提交任何内容。 ----
     try:
-        plan = _plan_analysis(texts, model)
-        target = f"{group_title} · {display_name} · {len(texts)} 条消息{scan_warning}"
+        plan = _plan_analysis(texts, profile, global_prompt)
+        target = f"{group_title} · {display_name} · {len(texts)} 条消息 · {display_model}{scan_warning}"
         if plan.needs_confirmation and not await _confirm_analysis(message, plan, target):
             return await message.edit("确认已超时，未向 API 发送内容。")
         await _progress(f"⏳ 已提取 {len(texts)} 条消息，正在分析。{scan_warning}\n{plan.preview}")
-        if (api_key != sqlite.get(API_KEY_KEY) or base_url != sqlite.get(BASE_URL_KEY, DEFAULT_BASE_URL)
-                or model != sqlite.get(MODEL_KEY, DEFAULT_MODEL)):
+        if _settings()['profiles'].get(name) != profile:
             raise AnalysisError("分析期间 API 配置已改变，未发送内容，请重新发起。")
         summary, analysis_warning = await _map_reduce_summary(
             texts, api_key, base_url, model, progress_callback=_progress, plan=plan
@@ -1333,9 +1476,6 @@ async def _analyze(client: Client, message: Message, args: list) -> None:
         return await message.edit("❌ 分析失败，请检查配置或稍后重试。")
 
     # ---- 8. 输出结果 ----
-    # 确定输出中显示的模型名称
-    display_model = _shorten(sqlite.get(DISPLAY_MODEL_KEY, model))
-
     # 分离一句话总结和详细分析
     one_liner, detail = _split_summary(summary)
 
